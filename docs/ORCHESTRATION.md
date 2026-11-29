@@ -8,7 +8,7 @@ How this project is run. Three roles, one loop.
 | Orchestrator / reviewer | Claude (in the "Photo Manager" Project) | Writes task files, reviews reports and diffs against the spec and checklist, updates `docs/STATUS.md`, issues the next task |
 | Implementer | Antigravity with Gemini 4 Hydrogen (from 2026-11-25; Gemini 3.8 Flash before) | Executes exactly one task file, writes a report, stops |
 
-**One place to look:** at the end of every Claude conversation, Claude overwrites `docs/NEXT_STEPS.md` with exact step-by-step instructions for you (commands, what you should see, what to do if not). Open that file first. Lessons on Rust and Git accumulate in `docs/LEARNING.md`; the current lesson is also inside NEXT_STEPS, so you never have to hunt.
+**One place to look:** at the end of every Claude conversation, Claude overwrites `docs/NEXT_STEPS.md` with exact step-by-step instructions for you (commands, what you should see, what to do if not). Open that file first. Lessons on Rust and Git accumulate in `docs/LEARNING.md`; the current lesson is also inside NEXT_STEPS, so you never have to hunt. Since sync-29 `docs/NEXT_STEPS.md` is also in each sync zip and committed, so earlier versions stay in Git history (`git log --oneline -- docs/NEXT_STEPS.md`; `git show <commit>:docs/NEXT_STEPS.md`).
 
 Claude cannot see your repository or run your code. Reviews are only as good as the evidence you bring back (section 4).
 

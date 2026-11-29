@@ -1,6 +1,6 @@
 # Coding agent profile: Gemini 4 Hydrogen
 
-Written 2026-11-25 by the orchestrator. **Updated 2026-11-26 (§6: owner decision "go big first", after the TASK-1F review).** For task planning it replaces §5 of `docs/ORCHESTRATION.md`. Recorded in `docs/STATUS.md` as D31 and D34 and in spec v2.1.7 (D31) and v2.1.8 (D34).
+Written 2026-11-25 by the orchestrator. **Updated 2026-11-29 (§4: 1G result).** **Updated 2026-11-26 (§6: owner decision "go big first", after the TASK-1F review).** For task planning it replaces §5 of `docs/ORCHESTRATION.md`. Recorded in `docs/STATUS.md` as D31 and D34 and in spec v2.1.7 (D31) and v2.1.8 (D34).
 
 **Owner decisions, 2026-11-25:** Hydrogen replaces Gemini 3.8 Flash entirely. Plan as if the agent quota is unlimited (the owner will say if that changes). Plan bigger tasks, but keep the evidence rules and the stop conditions. Treat every claim about Hydrogen as unproven until our own reviews show it, and learn as we go. The owner is trying effort `high` for a while.
 
@@ -67,13 +67,14 @@ Red CI with no code defect (advisories) is not the agent's.
 
 **Results so far.**
 - **1F (2026-11-26, reports/REVIEW-1F.md):** accepted in 1 round, about 3,900 changed lines, two themes, no code finding, no invented output seen, four small report slips, one stop-free honest deviation caused by an inconsistency in my task file. H1 supported, H3 supported, H4 supported, H2 not contradicted but not established (I read few test bodies), H5 no sign. One data point.
+- **1G (2026-11-28, reports/REVIEW-1G.md):** accepted in 3 rounds; three themes; about 3,500 changed lines in rounds 1 and 2 plus +776/-52 in round 3 (squash: 37 files, +7,120/-219 including the 3,160-line report). Shrink trigger 1 fired (three rounds). Whose hurdles: the cargo-deny BSL-1.0 licence (B1) and the quadratic Remove (O1, from the 1A schema) were not the agent's; the hollow-until-demonstrated Windows kill test (B2), the report slips (B3) and the never-scanned state (O2) were. In round 3 my R4 text contradicted itself (exactly four indexes, and a guard over every foreign key); the agent stopped and asked through Antigravity's question box, which is a stop condition honoured, and the hurdle is mine. No invented output in rounds 2 and 3; the one statement I could not trace was real. H1 supported (rounds 2 and 3), H2 not contradicted (mutation demos shown, B2 closed), H3 supported, H4 not supported (three rounds), H5 no sign. Next task: at most two themes, about 6,000 lines.
 
 **Decision rule (the 2026-11-25 proposal) is replaced by §6.**
 
 ## 5. Edits that need the owner or a later sync
 
 - `AGENTS.md` (repo copy is authoritative; the Project copy is stale): the cutoff sentence now says Hydrogen (done in sync-26, 7,450 bytes; the verify logs show 7,439 characters, the same text counted in characters instead of bytes).
-- `docs/STATUS.md` D31 is done. D34 (this update) and the 1F results are in `docs/STATUS-sync-27-edits.md` until the next full STATUS rewrite.
+- `docs/STATUS.md` D31 is done. D34 (this update) and the 1F results are in `docs/STATUS.md` since the compact rewrite (sync-28); `docs/STATUS-sync-27-edits.md` is history.
 
 ## 6. Owner decision 2026-11-26: go big first, shrink on hurdles (D34)
 
