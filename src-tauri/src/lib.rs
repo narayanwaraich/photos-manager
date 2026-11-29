@@ -9,6 +9,7 @@ pub mod metadata;
 pub mod platform;
 pub mod scanner;
 pub mod smoke;
+pub mod watcher;
 
 use image_pipeline::ImageProcessor;
 use std::path::{Path, PathBuf};
@@ -28,6 +29,9 @@ pub enum StartupError {
 
     #[error("Failed to initialize libvips image processing library: {0}")]
     LibvipsInitFailed(String),
+
+    #[error("Main application window could not be found or shown")]
+    MainWindowNotFound,
 }
 
 impl StartupError {
@@ -38,6 +42,7 @@ impl StartupError {
             Self::CatalogueOpenFailed(_) => "catalogue_open_failed",
             Self::PlatformMismatch { .. } => "catalogue_platform_mismatch",
             Self::LibvipsInitFailed(_) => "libvips_init_failed",
+            Self::MainWindowNotFound => "main_window_not_found",
         }
     }
 
@@ -56,6 +61,9 @@ impl StartupError {
             }
             Self::LibvipsInitFailed(_) => {
                 "The image processing engine (libvips) failed to initialize."
+            }
+            Self::MainWindowNotFound => {
+                "The main application window could not be initialized."
             }
         }
     }
@@ -112,6 +120,19 @@ fn get_fixtures_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("tests/fixtures/generated"))
 }
 
+/// Shows and focuses the main window once startup and state management succeed (risk 55).
+fn show_main_window(app: &tauri::AppHandle) -> Result<(), StartupError> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or(StartupError::MainWindowNotFound)?;
+    window
+        .show()
+        .map_err(|_| StartupError::MainWindowNotFound)?;
+    // Focusing is best-effort once the window is visible; ignore OS focus restrictions.
+    let _ = window.set_focus();
+    Ok(())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let builder = tauri::Builder::default()
@@ -124,6 +145,8 @@ pub fn run() {
             commands::remove_root,
             commands::start_scan,
             commands::cancel_scan,
+            commands::get_auto_scan,
+            commands::set_auto_scan,
         ])
         // Register custom URI scheme protocol for thumbnail serving (spec §7.2)
         // macOS: asset-thumb://localhost/<id>
@@ -201,16 +224,30 @@ pub fn run() {
                     });
 
                     let active_checks = commands::ActiveReachableChecks::default();
-                    let job_manager = std::sync::Arc::new(jobs::JobManager::new_with_in_flight(
+                    let watcher_manager = std::sync::Arc::new(watcher::WatcherManager::new_real());
+                    let job_manager = std::sync::Arc::new(jobs::JobManager::new_with_deps(
                         pool.clone(),
                         std::sync::Arc::clone(&active_checks.0),
+                        Some(std::sync::Arc::clone(&watcher_manager)),
                     ));
                     let protected_ctx = library::ProtectedContext::from_environment(&app_data_dir);
                     app.manage(protected_ctx);
-                    app.manage(pool);
-                    app.manage(active_checks);
+                    app.manage(pool.clone());
+                    app.manage(active_checks.clone());
                     app.manage(commands::DialogGuard::default());
-                    app.manage(job_manager);
+                    app.manage(std::sync::Arc::clone(&watcher_manager));
+                    app.manage(std::sync::Arc::clone(&job_manager));
+                    if let Err(startup_err) = show_main_window(app.handle()) {
+                        eprintln!("startup failed [{}]: {}", startup_err.code(), startup_err);
+                        show_startup_error_dialog(&startup_err);
+                        std::process::exit(1);
+                    }
+                    watcher::spawn_watcher_and_scheduler(
+                        pool,
+                        std::sync::Arc::clone(&active_checks.0),
+                        watcher_manager,
+                        job_manager,
+                    );
                     Ok(())
                 }
                 Err(startup_err) => {
@@ -253,6 +290,7 @@ mod tests {
                 found: "windows-utf16le".into(),
             },
             StartupError::LibvipsInitFailed("init error".into()),
+            StartupError::MainWindowNotFound,
         ];
 
         let mut seen_codes = HashSet::new();

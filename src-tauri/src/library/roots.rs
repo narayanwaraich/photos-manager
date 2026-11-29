@@ -232,10 +232,12 @@ use crate::library::availability::{
     check_root_availability, AvailabilityOutcome, DEFAULT_REACHABLE_TIMEOUT,
 };
 
-/// Read-only listing result pairing a `RootSummary` with the three-valued live availability outcome.
+/// Read-only listing result pairing a `RootSummary` with the three-valued live availability outcome
+/// and the root's native filesystem path (Rust-only, never sent across IPC).
 pub struct RootAvailabilityItem {
     pub summary: RootSummary,
     pub availability: AvailabilityOutcome,
+    pub native_path: std::path::PathBuf,
 }
 
 /// Lists all registered library roots with volume summaries, live reachable status, and counts (D29).
@@ -361,8 +363,11 @@ where
                 last_scan_at_ms: r.last_scan_at_ms,
                 last_job: r.last_job,
                 active_job_id: None,
+                changes_detected: false,
+                watching: crate::domain::WatchingState::Off,
             },
             availability,
+            native_path: crate::filesystem::blob_to_native(&r.path_native),
         });
     }
 
@@ -550,6 +555,8 @@ where
         last_scan_at_ms: rec.last_scan_at_ms,
         last_job: rec.last_job,
         active_job_id: None,
+        changes_detected: false,
+        watching: crate::domain::WatchingState::Off,
     })
 }
 
@@ -1669,5 +1676,233 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out5.volume_id, legacy_vol_id);
+    }
+
+    #[ignore]
+    #[tokio::test]
+    async fn remove_root_scale() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("scale_catalogue.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+
+        let root_dir = temp.path().join("ScalePhotos");
+        std::fs::create_dir_all(&root_dir).expect("create root dir");
+
+        let ctx = test_context(temp.path());
+        let outcome = add_root(&pool, &ctx, &root_dir, Some("Scale Root"))
+            .await
+            .expect("add_root");
+        let root_id = outcome.root_id;
+
+        let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.expect("begin tx");
+        let root_folder_id: (String,) =
+            sqlx::query_as("SELECT id FROM folders WHERE root_id = ? AND parent_id IS NULL;")
+                .bind(root_id.as_str())
+                .fetch_one(&mut *tx)
+                .await
+                .expect("root folder");
+
+        let mut folder_ids = Vec::with_capacity(907);
+        for f_idx in 0..907usize {
+            let folder_id = FolderId::new();
+            let name = format!("folder_{f_idx:04}");
+            let rel_bytes = name.as_bytes().to_vec();
+            sqlx::query(
+                "INSERT INTO folders (
+                    id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, 'present');",
+            )
+            .bind(folder_id.as_str())
+            .bind(root_id.as_str())
+            .bind(&root_folder_id.0)
+            .bind(&name)
+            .bind(&name)
+            .bind(&rel_bytes)
+            .bind(&rel_bytes)
+            .execute(&mut *tx)
+            .await
+            .expect("insert subfolder");
+            folder_ids.push(folder_id);
+        }
+
+        for i in 0..20_000usize {
+            let folder_id = &folder_ids[i % folder_ids.len()];
+            let file_id = format!("scale_file_{i:05}");
+            let asset_id = format!("scale_asset_{i:05}");
+            let name = format!("img_{i:05}.jpg");
+            let rel = format!("folder_{:04}/{}", i % folder_ids.len(), name);
+            let rel_bytes = rel.as_bytes().to_vec();
+
+            sqlx::query(
+                "INSERT INTO files (
+                    id, root_id, folder_id, name, extension, rel_path_display, rel_path_native,
+                    path_key, size_bytes, modified_at_ms, status, created_in_catalog_at_ms, updated_at_ms
+                 ) VALUES (?, ?, ?, ?, 'jpg', ?, ?, ?, 1024, 1000, 'present', 1000, 1000);",
+            )
+            .bind(&file_id)
+            .bind(root_id.as_str())
+            .bind(folder_id.as_str())
+            .bind(&name)
+            .bind(&rel)
+            .bind(&rel_bytes)
+            .bind(&rel_bytes)
+            .execute(&mut *tx)
+            .await
+            .expect("insert file");
+
+            sqlx::query(
+                "INSERT INTO assets (
+                    id, kind, primary_file_id, format, is_favorite, status,
+                    created_in_catalog_at_ms, updated_at_ms
+                 ) VALUES (?, 'image', ?, 'jpeg', 0, 'present', 1000, 1000);",
+            )
+            .bind(&asset_id)
+            .bind(&file_id)
+            .execute(&mut *tx)
+            .await
+            .expect("insert asset");
+
+            sqlx::query(
+                "INSERT INTO asset_files (asset_id, file_id, role) VALUES (?, ?, 'primary');",
+            )
+            .bind(&asset_id)
+            .bind(&file_id)
+            .execute(&mut *tx)
+            .await
+            .expect("insert asset_file");
+        }
+        tx.commit().await.expect("commit setup");
+
+        let start = std::time::Instant::now();
+        remove_root(&pool, &root_id, 20_000)
+            .await
+            .expect("remove_root");
+        let elapsed = start.elapsed();
+        println!(
+            "remove_root_scale elapsed: {:.3}s ({} ms)",
+            elapsed.as_secs_f64(),
+            elapsed.as_millis()
+        );
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        let files_left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM files WHERE root_id = ?;")
+            .bind(root_id.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count files");
+        let folders_left: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM folders WHERE root_id = ?;")
+                .bind(root_id.as_str())
+                .fetch_one(&mut *conn)
+                .await
+                .expect("count folders");
+        let assets_left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM assets;")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count assets");
+        let asset_files_left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM asset_files;")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("count asset_files");
+
+        assert_eq!(files_left.0, 0);
+        assert_eq!(folders_left.0, 0);
+        assert_eq!(assets_left.0, 0);
+        assert_eq!(asset_files_left.0, 0);
+    }
+
+    #[tokio::test]
+    async fn counts_exclude_missing_and_remove_root_deletes_all_rows_including_missing() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("missing_counts.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+
+        let root_dir = temp.path().join("MissingCountsRoot");
+        let sub_dir = root_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("create dirs");
+        std::fs::write(root_dir.join("p1.jpg"), b"img1").expect("write p1");
+        std::fs::write(root_dir.join("p2.jpg"), b"img2").expect("write p2");
+        std::fs::write(sub_dir.join("p3.jpg"), b"img3").expect("write p3");
+
+        let ctx = test_context(temp.path());
+        let outcome = add_root(&pool, &ctx, &root_dir, Some("Counts Root"))
+            .await
+            .expect("add_root");
+        let root_id = outcome.root_id;
+
+        crate::scanner::scan_root(
+            &pool,
+            &root_id,
+            crate::scanner::ScanOptions::default(),
+            crate::scanner::ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .expect("initial scan");
+
+        let roots_before = list_roots(&pool).await.expect("list_roots");
+        assert_eq!(roots_before[0].file_count, 3);
+        assert_eq!(roots_before[0].folder_count, 1);
+
+        // Delete one file and its subfolder from disk, then rescan so it is marked 'missing'.
+        std::fs::remove_dir_all(&sub_dir).expect("delete sub_dir");
+        crate::scanner::scan_root(
+            &pool,
+            &root_id,
+            crate::scanner::ScanOptions::default(),
+            crate::scanner::ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .expect("rescan after delete");
+
+        // Summary and preview must agree on 2 non-missing files (and 0 non-missing folders, 2 assets).
+        let roots_after = list_roots(&pool).await.expect("list_roots");
+        assert_eq!(roots_after[0].file_count, 2);
+        assert_eq!(roots_after[0].folder_count, 0);
+
+        let preview = preview_remove_root(&pool, &root_id)
+            .await
+            .expect("preview_remove_root");
+        assert_eq!(preview.file_count, 2);
+        assert_eq!(preview.folder_count, 0);
+        assert_eq!(preview.asset_count, 2);
+
+        // Confirm missing rows still exist in SQLite before remove_root.
+        let mut conn = pool.acquire().await.expect("acquire");
+        let total_files_before: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM files WHERE root_id = ?;")
+                .bind(root_id.as_str())
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(total_files_before.0, 3);
+        drop(conn);
+
+        // remove_root succeeds with preview.file_count (2) and deletes EVERY row, including missing rows.
+        remove_root(&pool, &root_id, preview.file_count)
+            .await
+            .expect("remove_root");
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        let files_left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM files WHERE root_id = ?;")
+            .bind(root_id.as_str())
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        let folders_left: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM folders WHERE root_id = ?;")
+                .bind(root_id.as_str())
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        let assets_left: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM assets;")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+
+        assert_eq!(files_left.0, 0);
+        assert_eq!(folders_left.0, 0);
+        assert_eq!(assets_left.0, 0);
     }
 }
