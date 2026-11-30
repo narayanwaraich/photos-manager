@@ -73,7 +73,7 @@ test("formatCompletedSummary includes local finish time when provided and omits 
 
   assert.equal(
     formatCompletedSummary(counts, 0, ts, utcParts),
-    "Scan completed at 99:99:99: deliberate failure for (c2) verify check.",
+    "Scan completed at 14:32:05: 1 new, 0 changed, 2 unchanged, 0 moved, 0 marked missing, 0 skipped by rule, 0 warnings.",
   );
   assert.equal(
     formatCompletedSummary(counts, 0, null),
