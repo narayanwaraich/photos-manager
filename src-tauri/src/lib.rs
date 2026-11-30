@@ -11,8 +11,7 @@ pub mod scanner;
 pub mod smoke;
 pub mod watcher;
 
-use image_pipeline::ImageProcessor;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tauri::Manager;
 
 /// Startup error covering all failure modes during application initialization (spec §12.1, D7).
@@ -113,13 +112,6 @@ pub fn show_startup_error_dialog(err: &StartupError) {
         .show();
 }
 
-fn get_fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .map(|p| p.join("tests").join("fixtures").join("generated"))
-        .unwrap_or_else(|| PathBuf::from("tests/fixtures/generated"))
-}
-
 /// Shows and focuses the main window once startup and state management succeed (risk 55).
 fn show_main_window(app: &tauri::AppHandle) -> Result<(), StartupError> {
     let window = app
@@ -147,52 +139,40 @@ pub fn run() {
             commands::cancel_scan,
             commands::get_auto_scan,
             commands::set_auto_scan,
+            commands::list_assets,
+            commands::get_asset,
         ])
-        // Register custom URI scheme protocol for thumbnail serving (spec §7.2)
-        // macOS: asset-thumb://localhost/<id>
-        // Windows: http://asset-thumb.localhost/<id>
-        //
-        // SPIKE ONLY: The handler below is a Phase 0 feasibility spike that serves a static fixture
-        // image to validate the custom URI scheme and CSP headers. In Phase 2, this must be replaced with:
-        //  1. Database asset/derivative ID lookup (resolving <id> from the catalogue).
-        //  2. Real app cache directory resolution via Tauri's path API (app.path().app_cache_dir()).
-        //  3. An asynchronous protocol handler (register_asynchronous_uri_scheme_protocol) to avoid
-        //     blocking the main thread during image retrieval or generation.
-        .register_uri_scheme_protocol("asset-thumb", |_ctx, request| {
-            let path = request.uri().path();
-            if path.contains("test-thumb") {
-                // Serve generated thumbnail from fixtures or cache
-                let fixtures = get_fixtures_dir();
-                let sample_file = fixtures.join("image_plain.png");
+        // Register asynchronous custom URI scheme protocol for on-demand derivatives (spec §7.2, TASK-2A l)
+        // macOS: asset-thumb://localhost/<asset_id>/<kind>[?v=<version>]
+        // Windows: http://asset-thumb.localhost/<asset_id>/<kind>[?v=<version>]
+        .register_asynchronous_uri_scheme_protocol("asset-thumb", |ctx, request, responder| {
+            let method = request.method().clone();
+            let uri = request.uri().clone();
 
-                if let Ok(processor) = image_pipeline::vips::VipsImageProcessor::new() {
-                    let cache_dir = std::env::temp_dir().join("photos_manager_thumb_cache");
-                    let thumb_path = cache_dir.join("test_thumb.webp");
-
-                    if processor
-                        .generate_thumbnail(&sample_file, &thumb_path, 320)
-                        .is_ok()
-                    {
-                        if let Ok(bytes) = std::fs::read(&thumb_path) {
-                            return http::Response::builder()
-                                .status(200)
-                                .header("Content-Type", "image/webp")
-                                .body(bytes)
-                                .unwrap_or_else(|_| {
-                                    http::Response::builder()
-                                        .status(500)
-                                        .body(Vec::new())
-                                        .unwrap()
-                                });
-                        }
-                    }
-                }
+            // Validate URI syntax and method synchronously before touching state, DB, or disk.
+            if let Err(status) =
+                image_pipeline::derivatives::parse_asset_thumb_request(&method, &uri)
+            {
+                let mut resp = http::Response::new(Vec::new());
+                *resp.status_mut() = status;
+                responder.respond(resp);
+                return;
             }
 
-            http::Response::builder()
-                .status(404)
-                .body(b"Thumbnail not found".to_vec())
-                .unwrap()
+            let service = ctx
+                .app_handle()
+                .try_state::<std::sync::Arc<image_pipeline::derivatives::DerivativeService>>()
+                .map(|state| std::sync::Arc::clone(state.inner()));
+
+            tauri::async_runtime::spawn(async move {
+                let resp = image_pipeline::derivatives::handle_protocol_request(
+                    service.as_deref(),
+                    &method,
+                    &uri,
+                )
+                .await;
+                responder.respond(resp);
+            });
         })
         .setup(|app| {
             let app_data_dir = match app.path().app_data_dir() {
@@ -206,6 +186,26 @@ pub fn run() {
                     std::process::exit(1);
                 }
             };
+
+            let app_cache_dir = match app.path().app_cache_dir() {
+                Ok(dir) => dir,
+                Err(e) => {
+                    let err = StartupError::AppDataDirNotUsable(format!(
+                        "Failed to resolve app cache directory: {e}"
+                    ));
+                    eprintln!("startup failed [{}]: {}", err.code(), err);
+                    show_startup_error_dialog(&err);
+                    std::process::exit(1);
+                }
+            };
+            if let Err(e) = std::fs::create_dir_all(&app_cache_dir) {
+                let err = StartupError::AppDataDirNotUsable(format!(
+                    "Failed to create app cache directory: {e}"
+                ));
+                eprintln!("startup failed [{}]: {}", err.code(), err);
+                show_startup_error_dialog(&err);
+                std::process::exit(1);
+            }
 
             let startup_res =
                 tauri::async_runtime::block_on(async { startup_with_path(&app_data_dir).await });
@@ -223,6 +223,22 @@ pub fn run() {
                         }
                     });
 
+                    let processor = match image_pipeline::vips::VipsImageProcessor::new() {
+                        Ok(p) => std::sync::Arc::new(p),
+                        Err(e) => {
+                            let err = StartupError::LibvipsInitFailed(e.to_string());
+                            eprintln!("startup failed [{}]: {}", err.code(), err);
+                            show_startup_error_dialog(&err);
+                            std::process::exit(1);
+                        }
+                    };
+                    let derivative_service =
+                        std::sync::Arc::new(image_pipeline::derivatives::DerivativeService::new(
+                            pool.clone(),
+                            app_cache_dir,
+                            processor,
+                        ));
+
                     let active_checks = commands::ActiveReachableChecks::default();
                     let watcher_manager = std::sync::Arc::new(watcher::WatcherManager::new_real());
                     let job_manager = std::sync::Arc::new(jobs::JobManager::new_with_deps(
@@ -233,6 +249,7 @@ pub fn run() {
                     let protected_ctx = library::ProtectedContext::from_environment(&app_data_dir);
                     app.manage(protected_ctx);
                     app.manage(pool.clone());
+                    app.manage(derivative_service);
                     app.manage(active_checks.clone());
                     app.manage(commands::DialogGuard::default());
                     app.manage(std::sync::Arc::clone(&watcher_manager));

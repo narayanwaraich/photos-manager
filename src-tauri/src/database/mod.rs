@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod derivatives;
 pub mod files;
 pub mod folders;
 pub mod jobs;
@@ -8,6 +9,7 @@ pub mod scan;
 pub mod volumes;
 
 pub use assets::*;
+pub use derivatives::*;
 pub use files::*;
 pub use folders::*;
 pub use jobs::*;
@@ -1528,13 +1530,13 @@ mod tests {
         let pool = init_pool(&db_path).await.expect("init_pool");
         let mut conn = pool.acquire().await.expect("acquire");
 
-        // 1. Verify migration count is 5
+        // 1. Verify migration count is 6
         let count_row: (i64,) =
             sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1;")
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 5, "5 migrations must be successfully applied");
+        assert_eq!(count_row.0, 6, "6 migrations must be successfully applied");
 
         // 2. Verify jobs table exists
         let table_row: Option<(String,)> = sqlx::query_as(
@@ -1712,6 +1714,143 @@ mod tests {
 
                 // Owner-approved scope (R4): check ON DELETE CASCADE foreign keys;
                 // library_roots.volume_id is ON DELETE NO ACTION and volumes are never deleted.
+                if !on_delete.eq_ignore_ascii_case("CASCADE") {
+                    assert!(
+                        table == "library_roots" && fk_cols == ["volume_id"],
+                        "Unexpected non-cascading foreign key without index guard: {}.({}) [on_delete={}]",
+                        table,
+                        fk_cols.join(", "),
+                        on_delete
+                    );
+                    continue;
+                }
+
+                let covered = non_partial_index_cols.iter().any(|idx_cols| {
+                    idx_cols.len() >= fk_cols.len() && idx_cols[..fk_cols.len()] == fk_cols[..]
+                });
+                assert!(
+                    covered,
+                    "Foreign key {}.({}) (ON DELETE {}) has no index with ({}) as its leftmost column(s)",
+                    table,
+                    fk_cols.join(", "),
+                    on_delete,
+                    fk_cols.join(", ")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn derivatives_migration_applies_and_guard_test_still_passes() {
+        let temp_dir = tempdir().expect("tempdir");
+        let db_path = temp_dir.path().join("derivatives_migration.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+        let mut conn = pool.acquire().await.expect("acquire");
+
+        let count_row: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1;")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("count migrations");
+        assert_eq!(count_row.0, 6, "Migration 6 must be applied");
+
+        let table_exists: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'derivatives';",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("check derivatives table");
+        assert_eq!(table_exists.0, 1);
+
+        let idx_exists: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_files_mtime';",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("check idx_files_mtime index");
+        assert_eq!(idx_exists.0, 1);
+
+        // Verify unique constraint on (asset_id, kind) provides leftmost index on asset_id
+        assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
+    }
+
+    async fn assert_cascading_foreign_keys_have_leftmost_index(pool: &SqlitePool) {
+        use sqlx::Row;
+        use std::collections::BTreeMap;
+
+        let mut conn = pool.acquire().await.expect("acquire");
+        let table_rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT name FROM sqlite_master
+             WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != '_sqlx_migrations'
+             ORDER BY name;",
+        )
+        .fetch_all(&mut *conn)
+        .await
+        .expect("list tables");
+
+        assert!(!table_rows.is_empty(), "migrated schema must have tables");
+
+        for (table,) in table_rows {
+            let fk_pragma = format!(
+                "PRAGMA foreign_key_list(\"{}\");",
+                table.replace('"', "\"\"")
+            );
+            let fk_rows = sqlx::query(&fk_pragma)
+                .fetch_all(&mut *conn)
+                .await
+                .expect("pragma_foreign_key_list");
+
+            let mut fks_by_id: BTreeMap<i64, (String, Vec<(i64, String)>)> = BTreeMap::new();
+            for row in fk_rows {
+                let fk_id: i64 = row.try_get("id").expect("fk id");
+                let seq: i64 = row.try_get("seq").expect("fk seq");
+                let from_col: String = row.try_get("from").expect("fk from");
+                let on_delete: String = row.try_get("on_delete").expect("fk on_delete");
+                let entry = fks_by_id
+                    .entry(fk_id)
+                    .or_insert_with(|| (on_delete, Vec::new()));
+                entry.1.push((seq, from_col));
+            }
+
+            if fks_by_id.is_empty() {
+                continue;
+            }
+
+            let idx_list_pragma = format!("PRAGMA index_list(\"{}\");", table.replace('"', "\"\""));
+            let idx_rows = sqlx::query(&idx_list_pragma)
+                .fetch_all(&mut *conn)
+                .await
+                .expect("pragma_index_list");
+
+            let mut non_partial_index_cols: Vec<Vec<String>> = Vec::new();
+            for idx_row in idx_rows {
+                let partial: i64 = idx_row.try_get("partial").expect("index partial");
+                if partial != 0 {
+                    continue;
+                }
+                let idx_name: String = idx_row.try_get("name").expect("index name");
+                let idx_info_pragma =
+                    format!("PRAGMA index_info(\"{}\");", idx_name.replace('"', "\"\""));
+                let info_rows = sqlx::query(&idx_info_pragma)
+                    .fetch_all(&mut *conn)
+                    .await
+                    .expect("pragma_index_info");
+                let mut cols: Vec<(i64, String)> = Vec::new();
+                for info_row in info_rows {
+                    let seqno: i64 = info_row.try_get("seqno").expect("index seqno");
+                    let col_name: Option<String> = info_row.try_get("name").expect("index col");
+                    if let Some(name) = col_name {
+                        cols.push((seqno, name));
+                    }
+                }
+                cols.sort_by_key(|(seqno, _)| *seqno);
+                non_partial_index_cols.push(cols.into_iter().map(|(_, name)| name).collect());
+            }
+
+            for (_fk_id, (on_delete, mut seq_cols)) in fks_by_id {
+                seq_cols.sort_by_key(|(seq, _)| *seq);
+                let fk_cols: Vec<String> = seq_cols.into_iter().map(|(_, c)| c).collect();
+
                 if !on_delete.eq_ignore_ascii_case("CASCADE") {
                     assert!(
                         table == "library_roots" && fk_cols == ["volume_id"],

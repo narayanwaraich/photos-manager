@@ -3,7 +3,215 @@ use sqlx::{Row, SqliteConnection};
 use std::str::FromStr;
 
 use crate::database::models::AssetRow;
-use crate::domain::{AssetId, AssetKind, AssetStatus, CatalogueError, FileId};
+use crate::domain::{AssetId, AssetKind, AssetStatus, CatalogueError, FileId, RootStatus};
+
+/// Keyset pagination cursor parts `(files.modified_at_ms, files.id)` (TASK-2A m, n).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetListCursor {
+    pub modified_at_ms: i64,
+    pub file_id: String,
+}
+
+/// Filter parameters for `list_assets_page`.
+#[derive(Debug, Clone, Default)]
+pub struct ListAssetsFilter {
+    pub root_id: Option<String>,
+    pub cursor: Option<AssetListCursor>,
+    pub limit: i64,
+}
+
+/// Single asset row projected for the paginated grid list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetListItemRecord {
+    pub asset_id: String,
+    pub name: String,
+    pub format: Option<String>,
+    pub root_status: RootStatus,
+    pub asset_status: AssetStatus,
+    pub file_id: String,
+    pub modified_at_ms: i64,
+}
+
+/// Page result returned by `list_assets_page`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetListPageRecord {
+    pub items: Vec<AssetListItemRecord>,
+    pub next_cursor: Option<AssetListCursor>,
+}
+
+/// Detailed metadata projected for `get_asset` (viewer info line, zero paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssetDetailRecord {
+    pub asset_id: String,
+    pub name: String,
+    pub format: Option<String>,
+    pub size_bytes: i64,
+    pub modified_at_ms: i64,
+    pub root_name: String,
+    pub root_status: RootStatus,
+    pub asset_status: AssetStatus,
+}
+
+/// Returns the exact SQL query used by `list_assets_page` so `EXPLAIN QUERY PLAN` tests
+/// validate the real production SQL.
+pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
+    match (has_root, has_cursor) {
+        (false, false) => {
+            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+                    r.status AS root_status, a.status AS asset_status,
+                    f.id AS file_id, f.modified_at_ms AS modified_at_ms
+             FROM files f INDEXED BY idx_files_mtime
+             CROSS JOIN assets a ON a.primary_file_id = f.id
+             JOIN library_roots r ON r.id = f.root_id
+             WHERE a.status IN ('present', 'error')
+               AND f.status != 'missing'
+               AND r.status != 'removed'
+             ORDER BY f.modified_at_ms DESC, f.id DESC
+             LIMIT ?;"
+        }
+        (false, true) => {
+            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+                    r.status AS root_status, a.status AS asset_status,
+                    f.id AS file_id, f.modified_at_ms AS modified_at_ms
+             FROM files f INDEXED BY idx_files_mtime
+             CROSS JOIN assets a ON a.primary_file_id = f.id
+             JOIN library_roots r ON r.id = f.root_id
+             WHERE a.status IN ('present', 'error')
+               AND f.status != 'missing'
+               AND r.status != 'removed'
+               AND (f.modified_at_ms, f.id) < (?, ?)
+             ORDER BY f.modified_at_ms DESC, f.id DESC
+             LIMIT ?;"
+        }
+        (true, false) => {
+            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+                    r.status AS root_status, a.status AS asset_status,
+                    f.id AS file_id, f.modified_at_ms AS modified_at_ms
+             FROM files f INDEXED BY idx_files_mtime
+             CROSS JOIN assets a ON a.primary_file_id = f.id
+             JOIN library_roots r ON r.id = f.root_id
+             WHERE f.root_id = ?
+               AND a.status IN ('present', 'error')
+               AND f.status != 'missing'
+               AND r.status != 'removed'
+             ORDER BY f.modified_at_ms DESC, f.id DESC
+             LIMIT ?;"
+        }
+        (true, true) => {
+            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+                    r.status AS root_status, a.status AS asset_status,
+                    f.id AS file_id, f.modified_at_ms AS modified_at_ms
+             FROM files f INDEXED BY idx_files_mtime
+             CROSS JOIN assets a ON a.primary_file_id = f.id
+             JOIN library_roots r ON r.id = f.root_id
+             WHERE f.root_id = ?
+               AND a.status IN ('present', 'error')
+               AND f.status != 'missing'
+               AND r.status != 'removed'
+               AND (f.modified_at_ms, f.id) < (?, ?)
+             ORDER BY f.modified_at_ms DESC, f.id DESC
+             LIMIT ?;"
+        }
+    }
+}
+
+/// Fetches a keyset-paginated page of assets ordered by `(files.modified_at_ms DESC, files.id DESC)`.
+pub async fn list_assets_page(
+    conn: &mut SqliteConnection,
+    filter: &ListAssetsFilter,
+) -> Result<AssetListPageRecord, CatalogueError> {
+    let limit = filter.limit.clamp(1, 1000);
+    let fetch_limit = limit + 1;
+    let sql = list_assets_query_sql(filter.root_id.is_some(), filter.cursor.is_some());
+
+    let mut q = sqlx::query(sql);
+    if let Some(ref root_id) = filter.root_id {
+        q = q.bind(root_id);
+    }
+    if let Some(ref cursor) = filter.cursor {
+        q = q.bind(cursor.modified_at_ms).bind(&cursor.file_id);
+    }
+    q = q.bind(fetch_limit);
+
+    let rows = q.fetch_all(&mut *conn).await?;
+    let has_more = rows.len() > limit as usize;
+
+    let mut items = Vec::with_capacity(limit.min(rows.len() as i64) as usize);
+    for row in rows.into_iter().take(limit as usize) {
+        let root_status_str: String = row.try_get("root_status")?;
+        let asset_status_str: String = row.try_get("asset_status")?;
+        let root_status = RootStatus::from_str(&root_status_str)
+            .map_err(|e| CatalogueError::InvalidEnum(e.to_string()))?;
+        let asset_status = AssetStatus::from_str(&asset_status_str)
+            .map_err(|e| CatalogueError::InvalidEnum(e.to_string()))?;
+
+        items.push(AssetListItemRecord {
+            asset_id: row.try_get("asset_id")?,
+            name: row.try_get("name")?,
+            format: row.try_get("format")?,
+            root_status,
+            asset_status,
+            file_id: row.try_get("file_id")?,
+            modified_at_ms: row.try_get("modified_at_ms")?,
+        });
+    }
+
+    let next_cursor = if has_more {
+        items.last().map(|last| AssetListCursor {
+            modified_at_ms: last.modified_at_ms,
+            file_id: last.file_id.clone(),
+        })
+    } else {
+        None
+    };
+
+    Ok(AssetListPageRecord { items, next_cursor })
+}
+
+/// Fetches non-path metadata for a single visible asset (used by the viewer info line).
+pub async fn get_asset_detail(
+    conn: &mut SqliteConnection,
+    asset_id: &AssetId,
+) -> Result<Option<AssetDetailRecord>, CatalogueError> {
+    let row: Option<SqliteRow> = sqlx::query(
+        "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+                f.size_bytes AS size_bytes, f.modified_at_ms AS modified_at_ms,
+                r.label AS root_name, r.status AS root_status, a.status AS asset_status
+         FROM assets a
+         JOIN files f ON a.primary_file_id = f.id
+         JOIN library_roots r ON f.root_id = r.id
+         WHERE a.id = ?
+           AND a.status IN ('present', 'error')
+           AND f.status != 'missing'
+           AND r.status != 'removed'
+         LIMIT 1;",
+    )
+    .bind(asset_id.as_str())
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let Some(r) = row else {
+        return Ok(None);
+    };
+
+    let root_status_str: String = r.try_get("root_status")?;
+    let asset_status_str: String = r.try_get("asset_status")?;
+    let root_status = RootStatus::from_str(&root_status_str)
+        .map_err(|e| CatalogueError::InvalidEnum(e.to_string()))?;
+    let asset_status = AssetStatus::from_str(&asset_status_str)
+        .map_err(|e| CatalogueError::InvalidEnum(e.to_string()))?;
+
+    Ok(Some(AssetDetailRecord {
+        asset_id: r.try_get("asset_id")?,
+        name: r.try_get("name")?,
+        format: r.try_get("format")?,
+        size_bytes: r.try_get("size_bytes")?,
+        modified_at_ms: r.try_get("modified_at_ms")?,
+        root_name: r.try_get("root_name")?,
+        root_status,
+        asset_status,
+    }))
+}
 
 /// Inserts an asset row along with its primary entry in `asset_files` (spec §5.2, D27).
 ///

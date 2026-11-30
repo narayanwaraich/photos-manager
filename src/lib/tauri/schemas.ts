@@ -156,3 +156,43 @@ export const RemoveRootPreviewSchema = z.object({
 });
 
 export type RemoveRootPreview = z.infer<typeof RemoveRootPreviewSchema>;
+
+export const ListAssetsRequestSchema = z.object({
+  rootId: z.string().optional(),
+  cursor: z.string().optional(),
+  limit: z.number().int().positive().optional(),
+});
+
+export type ListAssetsRequest = z.infer<typeof ListAssetsRequestSchema>;
+
+export const AssetListItemSchema = z.object({
+  assetId: z.string(),
+  name: z.string(),
+  format: z.string().nullable(),
+  available: z.boolean(),
+  hasError: z.boolean(),
+  version: z.number().int(),
+});
+
+export type AssetListItem = z.infer<typeof AssetListItemSchema>;
+
+export const ListAssetsResponseSchema = z.object({
+  items: z.array(AssetListItemSchema),
+  nextCursor: z.string().nullable(),
+});
+
+export type ListAssetsResponse = z.infer<typeof ListAssetsResponseSchema>;
+
+export const AssetDetailSchema = z.object({
+  assetId: z.string(),
+  name: z.string(),
+  format: z.string().nullable(),
+  sizeBytes: z.number().int().nonnegative(),
+  modifiedAtMs: z.number().int(),
+  rootName: z.string(),
+  available: z.boolean(),
+  hasError: z.boolean(),
+  version: z.number().int(),
+});
+
+export type AssetDetail = z.infer<typeof AssetDetailSchema>;

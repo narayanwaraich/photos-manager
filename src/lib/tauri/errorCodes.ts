@@ -46,6 +46,7 @@ export const KNOWN_IPC_ERROR_CODES = [
   "relocate_volume_mismatch",
   "relocate_content_mismatch",
   "volume_case_changed",
+  "invalid_cursor",
   "internal",
 ] as const;
 

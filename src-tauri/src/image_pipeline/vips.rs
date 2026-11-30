@@ -1,6 +1,9 @@
-use super::{ImageProcessor, ImageProcessorError, ThumbnailResult};
-use libvips::ops::{self, Interesting, Size, ThumbnailOptions, WebpsaveOptions};
-use libvips::{bindings, VipsApp};
+use super::{
+    check_pixel_limit, DerivativeGenError, ImageProcessor, ImageProcessorError,
+    ThumbnailGenOptions, ThumbnailResult,
+};
+use libvips::ops::{self, ForeignKeep, Interesting, Size, ThumbnailOptions, WebpsaveOptions};
+use libvips::{bindings, VipsApp, VipsImage};
 use std::ffi::CString;
 use std::path::Path;
 use std::sync::OnceLock;
@@ -118,6 +121,8 @@ pub fn init() -> Result<(), ImageProcessorError> {
 
 pub struct VipsImageProcessor {
     _app: &'static VipsApp,
+    #[cfg(test)]
+    fail_after_temp_write: std::sync::atomic::AtomicBool,
 }
 
 impl VipsImageProcessor {
@@ -131,7 +136,17 @@ impl VipsImageProcessor {
                 "libvips initialization succeeded but VIPS_APP is unset".into(),
             )
         })?;
-        Ok(Self { _app: app })
+        Ok(Self {
+            _app: app,
+            #[cfg(test)]
+            fail_after_temp_write: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_after_temp_write(&self, fail: bool) {
+        self.fail_after_temp_write
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -185,6 +200,7 @@ impl ImageProcessor for VipsImageProcessor {
 
         let webp_opts = WebpsaveOptions {
             q: 80,
+            keep: ForeignKeep::None,
             ..Default::default()
         };
 
@@ -192,6 +208,132 @@ impl ImageProcessor for VipsImageProcessor {
             let detail = read_vips_error(&format!("{:?}", e));
             ImageProcessorError::Processing(format!("WebP save failed: {}", detail))
         })?;
+
+        Ok(ThumbnailResult { width, height })
+    }
+
+    fn generate_derivative_atomic(
+        &self,
+        input_path: &Path,
+        output_path: &Path,
+        options: ThumbnailGenOptions,
+    ) -> Result<ThumbnailResult, DerivativeGenError> {
+        // Distinguish unreadable/missing/permission-denied originals before invoking libvips,
+        // so offline or temporarily inaccessible files never mark an asset as `error`.
+        if std::fs::File::open(input_path).is_err() {
+            return Err(DerivativeGenError::OriginalUnreadable);
+        }
+
+        let input_str = input_path
+            .to_str()
+            .ok_or(DerivativeGenError::OriginalUnreadable)?;
+
+        let parent = output_path.parent().ok_or(DerivativeGenError::IoFailed)?;
+        std::fs::create_dir_all(parent).map_err(|_| DerivativeGenError::IoFailed)?;
+
+        let stem = output_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("derivative");
+        let temp_path = parent.join(format!(".tmp-{}-{}.webp", uuid::Uuid::now_v7(), stem));
+        let temp_str = temp_path.to_str().ok_or(DerivativeGenError::IoFailed)?;
+
+        // Verify the cache directory is writable before invoking libvips so a cache-dir I/O
+        // failure is classified as IoFailed rather than a decode failure on the original.
+        let _probe_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|_| DerivativeGenError::IoFailed)?;
+        drop(_probe_file);
+
+        // Guard ensuring a temporary file is always removed on any early return or failure.
+        struct TempCleanup<'a>(&'a Path);
+        impl Drop for TempCleanup<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+            }
+        }
+        let cleanup = TempCleanup(&temp_path);
+
+        let opts = ThumbnailOptions {
+            height: options.max_edge as i32,
+            size: Size::Down,
+            no_rotate: false,
+            crop: Interesting::None,
+            export_profile: "srgb".into(),
+            ..Default::default()
+        };
+
+        let (width, height) = {
+            // Serialise libvips header inspection, thumbnailing, WebP save, and error buffer clear.
+            let _op_lock = lock_mutex(&VIPS_OP_MUTEX);
+
+            // Header-only open via vips_image_new_from_file (lazy demand-driven in libvips)
+            // enforces the 200 MP limit before full pixel decoding.
+            let header_img = match VipsImage::new_from_file(input_str) {
+                Ok(img) => img,
+                Err(_) => {
+                    let _ = read_vips_error("header_read_failed");
+                    return Err(DerivativeGenError::DecodeFailed);
+                }
+            };
+            let raw_w = header_img.get_width();
+            let raw_h = header_img.get_height();
+            drop(header_img);
+
+            if raw_w <= 0 || raw_h <= 0 {
+                return Err(DerivativeGenError::DecodeFailed);
+            }
+            check_pixel_limit(raw_w as u32, raw_h as u32)?;
+
+            let thumb = match ops::thumbnail_with_opts(input_str, options.max_edge as i32, &opts) {
+                Ok(img) => img,
+                Err(_) => {
+                    let _ = read_vips_error("thumbnail_failed");
+                    return Err(DerivativeGenError::DecodeFailed);
+                }
+            };
+
+            let w = thumb.get_width();
+            let h = thumb.get_height();
+            if w <= 0 || h <= 0 {
+                return Err(DerivativeGenError::DecodeFailed);
+            }
+
+            let webp_opts = WebpsaveOptions {
+                q: options.quality,
+                keep: ForeignKeep::None,
+                ..Default::default()
+            };
+
+            if ops::webpsave_with_opts(&thumb, temp_str, &webp_opts).is_err() {
+                let _ = read_vips_error("webpsave_failed");
+                return Err(DerivativeGenError::DecodeFailed);
+            }
+
+            (w as u32, h as u32)
+        };
+
+        // Fsync temporary file before atomic rename (spec §7.1).
+        let temp_file =
+            std::fs::File::open(&temp_path).map_err(|_| DerivativeGenError::IoFailed)?;
+        temp_file
+            .sync_all()
+            .map_err(|_| DerivativeGenError::IoFailed)?;
+        drop(temp_file);
+
+        #[cfg(test)]
+        if self
+            .fail_after_temp_write
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(DerivativeGenError::IoFailed);
+        }
+
+        std::fs::rename(&temp_path, output_path).map_err(|_| DerivativeGenError::IoFailed)?;
+        // Rename succeeded; disarm temporary-file removal guard.
+        std::mem::forget(cleanup);
 
         Ok(ThumbnailResult { width, height })
     }
@@ -437,6 +579,214 @@ mod tests {
                 "Expected magickload to fail because it is blocked, got: {}",
                 err_text
             );
+        }
+    }
+
+    #[test]
+    fn derivative_write_is_atomic_and_leaves_old_file_on_failure() {
+        let processor = VipsImageProcessor::new().expect("VipsImageProcessor::new failed");
+        let fixtures = fixtures_dir();
+        let input_file = fixtures.join("image_plain.png");
+        let temp_dir = tempdir().expect("tempdir");
+        let out_file = temp_dir.path().join("asset.webp");
+
+        let sentinel = b"existing-valid-webp-bytes";
+        std::fs::write(&out_file, sentinel).expect("write sentinel");
+
+        processor.set_fail_after_temp_write(true);
+        let err = processor
+            .generate_derivative_atomic(
+                &input_file,
+                &out_file,
+                ThumbnailGenOptions {
+                    max_edge: 256,
+                    quality: 80,
+                },
+            )
+            .expect_err("hook must fail after temp write");
+        assert_eq!(err, DerivativeGenError::IoFailed);
+
+        // Previous file must be untouched and no temp file left behind
+        let after = std::fs::read(&out_file).expect("read sentinel");
+        assert_eq!(after, sentinel);
+        let entries: Vec<_> = std::fs::read_dir(temp_dir.path())
+            .expect("read_dir")
+            .filter_map(Result::ok)
+            .collect();
+        assert_eq!(entries.len(), 1, "only the final file should remain");
+    }
+
+    #[test]
+    fn thumbnail_of_orientation_6_jpeg_and_heic_is_upright() {
+        let processor = VipsImageProcessor::new().expect("VipsImageProcessor::new failed");
+        let fixtures = fixtures_dir();
+        let temp_dir = tempdir().expect("tempdir");
+
+        // 640x480 with orientation 6 -> upright 480x640 -> max_edge 320 -> 240x320
+        let jpg_out = temp_dir.path().join("jpg_rot6.webp");
+        let jpg_res = processor
+            .generate_derivative_atomic(
+                &fixtures.join("image_orientation_6.jpg"),
+                &jpg_out,
+                ThumbnailGenOptions {
+                    max_edge: 320,
+                    quality: 80,
+                },
+            )
+            .expect("jpeg orientation 6");
+        assert_eq!((jpg_res.width, jpg_res.height), (240, 320));
+
+        let heif_supported = processor.is_loader_supported("heifload");
+        let require_heic = std::env::var("REQUIRE_HEIC").as_deref() == Ok("1");
+        if require_heic {
+            assert!(heif_supported, "REQUIRE_HEIC=1 but heifload not supported");
+        }
+        if heif_supported {
+            let heic_out = temp_dir.path().join("heic_rot6.webp");
+            let heic_res = processor
+                .generate_derivative_atomic(
+                    &fixtures.join("image_orientation_6.heic"),
+                    &heic_out,
+                    ThumbnailGenOptions {
+                        max_edge: 320,
+                        quality: 80,
+                    },
+                )
+                .expect("heic orientation 6");
+            assert_eq!((heic_res.width, heic_res.height), (240, 320));
+        }
+    }
+
+    #[test]
+    fn thumbnail_size_never_exceeds_requested_edge() {
+        let processor = VipsImageProcessor::new().expect("VipsImageProcessor::new failed");
+        let fixtures = fixtures_dir();
+        let temp_dir = tempdir().expect("tempdir");
+
+        for (file, edge) in [
+            ("image_orientation_1.jpg", 256u32),
+            ("image_orientation_6.jpg", 256u32),
+            ("image_plain.png", 256u32),
+            ("image_plain.png", 2048u32),
+        ] {
+            let out = temp_dir.path().join(format!("{file}_{edge}.webp"));
+            let res = processor
+                .generate_derivative_atomic(
+                    &fixtures.join(file),
+                    &out,
+                    ThumbnailGenOptions {
+                        max_edge: edge,
+                        quality: 80,
+                    },
+                )
+                .expect("generate");
+            assert!(
+                res.width <= edge && res.height <= edge,
+                "{file} exceeded edge {edge}: {}x{}",
+                res.width,
+                res.height
+            );
+        }
+    }
+
+    #[test]
+    fn images_above_200_megapixels_are_refused_before_decoding() {
+        assert_eq!(check_pixel_limit(20_000, 10_000), Ok(()));
+        assert_eq!(
+            check_pixel_limit(20_001, 10_000),
+            Err(DerivativeGenError::TooManyPixels)
+        );
+        assert_eq!(
+            check_pixel_limit(0, 100),
+            Err(DerivativeGenError::DecodeFailed)
+        );
+
+        let processor = VipsImageProcessor::new().expect("VipsImageProcessor::new failed");
+        let temp_dir = tempdir().expect("tempdir");
+        let huge_jpg = temp_dir.path().join("huge_header.jpg");
+        let out_webp = temp_dir.path().join("huge.webp");
+        // Minimal 61-byte JPEG SOF0 header claiming 20,000 x 15,000 = 300 MP (> 200 MP),
+        // which libvips reads via header inspection without allocating/decoding pixels.
+        let minimal_300mp_jpeg: [u8; 61] = [
+            0xFF, 0xD8, // SOI
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x3A, 0x98, 0x4E, 0x20, 0x01, 0x01, 0x11,
+            0x00, // SOF0: 15000h x 20000w
+            0xFF, 0xC4, 0x00, 0x1F, 0x00, 0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06,
+            0x07, 0x08, 0x09, 0x0A, 0x0B, // DHT
+            0xFF, 0xDA, 0x00, 0x08, 0x01, 0x01, 0x00, 0x00, 0x3F, 0x00, // SOS
+            0x00, 0xFF, 0xD9, // EOI
+        ];
+        std::fs::write(&huge_jpg, minimal_300mp_jpeg).expect("write huge header jpg");
+
+        let err = processor
+            .generate_derivative_atomic(
+                &huge_jpg,
+                &out_webp,
+                ThumbnailGenOptions {
+                    max_edge: 256,
+                    quality: 80,
+                },
+            )
+            .expect_err("300 MP image must be refused");
+        assert_eq!(err, DerivativeGenError::TooManyPixels);
+        assert!(!out_webp.exists());
+    }
+
+    #[test]
+    #[ignore = "Benchmark for Task 2A report measurement"]
+    fn measure_thumbnail_generation_speed_on_fixtures() {
+        let processor = VipsImageProcessor::new().expect("VipsImageProcessor::new failed");
+        let fixtures = fixtures_dir();
+        let temp_dir = tempdir().expect("tempdir");
+
+        for (name, file) in [
+            ("JPEG", "image_orientation_1.jpg"),
+            ("HEIC", "image_orientation_6.heic"),
+            ("PNG", "image_plain.png"),
+        ] {
+            let input = fixtures.join(file);
+            if file.ends_with(".heic") && !processor.is_loader_supported("heifload") {
+                println!("{name}: skipped (heifload unavailable)");
+                continue;
+            }
+            // Warmup
+            let warm = temp_dir.path().join("warm.webp");
+            processor
+                .generate_derivative_atomic(
+                    &input,
+                    &warm,
+                    ThumbnailGenOptions {
+                        max_edge: 256,
+                        quality: 80,
+                    },
+                )
+                .expect("warmup");
+
+            let runs = 30usize;
+            for trial in 1..=3 {
+                let start = std::time::Instant::now();
+                for i in 0..runs {
+                    let out = temp_dir.path().join(format!("{name}_{trial}_{i}.webp"));
+                    processor
+                        .generate_derivative_atomic(
+                            &input,
+                            &out,
+                            ThumbnailGenOptions {
+                                max_edge: 256,
+                                quality: 80,
+                            },
+                        )
+                        .expect("bench run");
+                }
+                let elapsed = start.elapsed();
+                let fps = runs as f64 / elapsed.as_secs_f64();
+                println!(
+                    "BENCH {name} trial={trial}: {runs} thumbs in {:.3}s = {:.1} files/s",
+                    elapsed.as_secs_f64(),
+                    fps
+                );
+            }
         }
     }
 }
