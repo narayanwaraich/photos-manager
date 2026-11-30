@@ -183,14 +183,10 @@ pub async fn process_file_entry(
         let existing_identity: Option<String> = row.try_get("file_identity")?;
         let existing_status_str: String = row.try_get("status")?;
 
-        // An unreadable identity (None) is "no evidence", not a change (TASK-2A Part 0b):
-        // - (Some, Some): equal => Unchanged; different => Changed.
-        // - (None, Some): keep existing stored identity, treat as Unchanged if size/mtime match.
-        // - (Some, None): fill in NULL stored identity, treat as Unchanged if size/mtime match.
-        // - (None, None): Unchanged.
         let identity_matches = match (params.file_identity, existing_identity.as_deref()) {
             (Some(new_id), Some(old_id)) => new_id == old_id,
-            (None, _) | (_, None) => true,
+            (None, None) => true,
+            _ => false,
         };
 
         let is_unchanged = existing_size == params.size_bytes
@@ -204,33 +200,15 @@ pub async fn process_file_entry(
                 &existing_status_str
             };
 
-            let identity_to_fill = match (params.file_identity, existing_identity.as_deref()) {
-                (Some(new_id), None) => Some(new_id),
-                _ => None,
-            };
-
-            if let Some(fill_id) = identity_to_fill {
-                sqlx::query(
-                    "UPDATE files SET scan_generation = ?, last_verified_at_ms = ?, status = ?, file_identity = ? WHERE id = ?;",
-                )
-                .bind(params.scan_generation)
-                .bind(params.now_ms)
-                .bind(status_to_set)
-                .bind(fill_id)
-                .bind(&file_id_str)
-                .execute(&mut *conn)
-                .await?;
-            } else {
-                sqlx::query(
-                    "UPDATE files SET scan_generation = ?, last_verified_at_ms = ?, status = ? WHERE id = ?;",
-                )
-                .bind(params.scan_generation)
-                .bind(params.now_ms)
-                .bind(status_to_set)
-                .bind(&file_id_str)
-                .execute(&mut *conn)
-                .await?;
-            }
+            sqlx::query(
+                "UPDATE files SET scan_generation = ?, last_verified_at_ms = ?, status = ? WHERE id = ?;",
+            )
+            .bind(params.scan_generation)
+            .bind(params.now_ms)
+            .bind(status_to_set)
+            .bind(&file_id_str)
+            .execute(&mut *conn)
+            .await?;
 
             return Ok(FileProcessOutcome::Unchanged);
         }
