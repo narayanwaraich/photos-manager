@@ -5,6 +5,7 @@ import {
   AUTO_SCAN_COMPLETED_BODY,
   format24HourTimeFromParts,
   formatAutoScanResultLine,
+  formatCompletedSummary,
   formatLocalTime24,
   getReachabilityLabel,
 } from "./scanText.ts";
@@ -48,4 +49,34 @@ test("getReachabilityLabel shows Checking... for Active+unreachable and not reac
   assert.equal(getReachabilityLabel("Offline", true), null);
   assert.equal(getReachabilityLabel("Paused", false), "not reachable");
   assert.equal(getReachabilityLabel("Removed", false), "not reachable");
+});
+
+test("formatCompletedSummary includes local finish time when provided and omits when null", () => {
+  const ts = Date.UTC(2024, 10, 24, 14, 32, 5);
+  const utcParts = (d) => ({
+    hours: d.getUTCHours(),
+    minutes: d.getUTCMinutes(),
+    seconds: d.getUTCSeconds(),
+  });
+  const counts = {
+    foldersSeen: 1,
+    filesSeen: 3,
+    new: 1,
+    changed: 0,
+    unchanged: 2,
+    moved: 0,
+    markedMissing: 0,
+    markedInaccessible: 0,
+    unsupported: 0,
+    skippedByRule: 0,
+  };
+
+  assert.equal(
+    formatCompletedSummary(counts, 0, ts, utcParts),
+    "Scan completed at 14:32:05: 1 new, 0 changed, 2 unchanged, 0 moved, 0 marked missing, 0 skipped by rule, 0 warnings.",
+  );
+  assert.equal(
+    formatCompletedSummary(counts, 0, null),
+    "Scan completed: 1 new, 0 changed, 2 unchanged, 0 moved, 0 marked missing, 0 skipped by rule, 0 warnings.",
+  );
 });

@@ -2175,3 +2175,115 @@ fn test_warning_codes_sync_with_typescript_and_scanner_sources() {
         }
     }
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn locked_file_probe() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let fix = setup_fixture().await;
+    let file_a = fix.root_path.join("a.jpg");
+    let file_b = fix.root_path.join("b.jpg");
+    let file_c = fix.root_path.join("c.jpg");
+
+    fs::write(&file_a, b"photo a").expect("write a.jpg");
+    fs::write(&file_b, b"photo b").expect("write b.jpg");
+    fs::write(&file_c, b"photo c").expect("write c.jpg");
+
+    async fn read_identity(pool: &sqlx::SqlitePool, name: &str) -> Option<String> {
+        let row: (Option<String>,) =
+            sqlx::query_as("SELECT file_identity FROM files WHERE name = ? LIMIT 1;")
+                .bind(name)
+                .fetch_one(pool)
+                .await
+                .expect("query file_identity");
+        row.0
+    }
+
+    fn counts_from(outcome: ScanOutcome) -> ScanCounts {
+        match outcome {
+            ScanOutcome::Completed(rep) => rep.counts,
+            ScanOutcome::Cancelled(_) => panic!("probe scan should not be cancelled"),
+        }
+    }
+
+    // 1. Initial scan (unlocked)
+    let c1 = counts_from(
+        scan_root(
+            &fix.pool,
+            &fix.root_id,
+            ScanOptions::default(),
+            ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .expect("scan 1"),
+    );
+    let id1 = read_identity(&fix.pool, "a.jpg").await;
+    println!(
+        "PROBE_SCAN_1: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
+        c1.new, c1.changed, c1.unchanged, c1.moved, c1.marked_missing, id1
+    );
+
+    // 2. Lock a.jpg exclusively (share mode 0) and keep the handle open across scan 2
+    let locked_handle = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&file_a)
+        .expect("open a.jpg with share_mode(0)");
+
+    let c2 = counts_from(
+        scan_root(
+            &fix.pool,
+            &fix.root_id,
+            ScanOptions::default(),
+            ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .expect("scan 2"),
+    );
+    let id2 = read_identity(&fix.pool, "a.jpg").await;
+    println!(
+        "PROBE_SCAN_2: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
+        c2.new, c2.changed, c2.unchanged, c2.moved, c2.marked_missing, id2
+    );
+
+    // 3. Drop the exclusive handle and run scan 3
+    drop(locked_handle);
+
+    let c3 = counts_from(
+        scan_root(
+            &fix.pool,
+            &fix.root_id,
+            ScanOptions::default(),
+            ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .expect("scan 3"),
+    );
+    let id3 = read_identity(&fix.pool, "a.jpg").await;
+    println!(
+        "PROBE_SCAN_3: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
+        c3.new, c3.changed, c3.unchanged, c3.moved, c3.marked_missing, id3
+    );
+
+    // 4. Fourth scan (unlocked)
+    let c4 = counts_from(
+        scan_root(
+            &fix.pool,
+            &fix.root_id,
+            ScanOptions::default(),
+            ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .expect("scan 4"),
+    );
+    let id4 = read_identity(&fix.pool, "a.jpg").await;
+    println!(
+        "PROBE_SCAN_4: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
+        c4.new, c4.changed, c4.unchanged, c4.moved, c4.marked_missing, id4
+    );
+}

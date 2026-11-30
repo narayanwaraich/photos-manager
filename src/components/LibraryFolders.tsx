@@ -293,6 +293,7 @@ export function LibraryFolders() {
                   summaryText: formatCompletedSummary(
                     validEvent.counts,
                     validEvent.warningCount,
+                    Date.now(),
                   ),
                   warnings: validEvent.warnings,
                   recorded: validEvent.recorded,

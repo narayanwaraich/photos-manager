@@ -128,7 +128,14 @@ runStep(
   ["--test", "scripts/test-exiftool-version.mjs"]
 );
 
-// 8. AGENTS.md length check (< 12000 chars)
+// 8. Frontend unit tests (explicit paths; Windows cmd does not expand globs)
+runStep(
+  "frontend unit tests",
+  "node",
+  ["--test", "src/lib/scanText.test.mjs"]
+);
+
+// 9. AGENTS.md length check (< 12000 chars)
 log(`\n======================================================`);
 log(`STEP: AGENTS.md length check (< 12,000 characters)`);
 log(`======================================================\n`);
