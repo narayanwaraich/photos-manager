@@ -316,8 +316,12 @@ impl ImageProcessor for VipsImageProcessor {
         };
 
         // Fsync temporary file before atomic rename (spec §7.1).
-        let temp_file =
-            std::fs::File::open(&temp_path).map_err(|_| DerivativeGenError::IoFailed)?;
+        // Open with write access because Windows FlushFileBuffers (called by sync_all)
+        // rejects read-only handles with ERROR_ACCESS_DENIED.
+        let temp_file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&temp_path)
+            .map_err(|_| DerivativeGenError::IoFailed)?;
         temp_file
             .sync_all()
             .map_err(|_| DerivativeGenError::IoFailed)?;

@@ -614,13 +614,15 @@ mod tests {
         }
     }
 
-    struct SlowBlockingProcessor {
-        delay: Duration,
+    struct ControlledBlockingProcessor {
         started: AtomicUsize,
         finished: AtomicUsize,
+        started_notify: Arc<tokio::sync::Notify>,
+        finished_notify: Arc<tokio::sync::Notify>,
+        release_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     }
 
-    impl ImageProcessor for SlowBlockingProcessor {
+    impl ImageProcessor for ControlledBlockingProcessor {
         fn generate_thumbnail(
             &self,
             _input_path: &Path,
@@ -637,8 +639,21 @@ mod tests {
             _options: ThumbnailGenOptions,
         ) -> Result<ThumbnailResult, DerivativeGenError> {
             self.started.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(self.delay);
+            self.started_notify.notify_waiters();
+
+            let (lock, cvar) = &*self.release_gate;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            while !*released {
+                released = cvar
+                    .wait(released)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+            }
+            drop(released);
+
             self.finished.fetch_add(1, Ordering::SeqCst);
+            self.finished_notify.notify_waiters();
             Err(DerivativeGenError::IoFailed)
         }
 
@@ -1114,16 +1129,22 @@ mod tests {
     async fn timeout_returns_503_does_not_mark_error_and_holds_permit_until_blocking_ends() {
         let fix = setup_scanned_fixture(&[("image_plain.png", "photo.png")]).await;
         let asset_id = first_asset_id(&fix.pool).await;
-        let slow_proc = Arc::new(SlowBlockingProcessor {
-            delay: Duration::from_millis(200),
+        let started_notify = Arc::new(tokio::sync::Notify::new());
+        let finished_notify = Arc::new(tokio::sync::Notify::new());
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        let slow_proc = Arc::new(ControlledBlockingProcessor {
             started: AtomicUsize::new(0),
             finished: AtomicUsize::new(0),
+            started_notify: Arc::clone(&started_notify),
+            finished_notify: Arc::clone(&finished_notify),
+            release_gate: Arc::clone(&release_gate),
         });
         let svc = Arc::new(DerivativeService::new_with_config(
             fix.pool.clone(),
             fix.cache_dir.clone(),
             slow_proc.clone(),
-            Duration::from_millis(40),
+            Duration::from_millis(200),
             PROCESSOR_VERSION,
         ));
 
@@ -1134,7 +1155,7 @@ mod tests {
         assert_eq!(resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
         assert!(resp.body().is_empty());
 
-        // Immediately after 503 timeout, the blocking thread is still running and MUST hold its permit
+        // Blocking call is deterministically paused on release_gate and MUST hold its permit
         assert_eq!(slow_proc.started.load(Ordering::SeqCst), 1);
         assert_eq!(slow_proc.finished.load(Ordering::SeqCst), 0);
         assert_eq!(
@@ -1151,8 +1172,25 @@ mod tests {
             .expect("query asset status");
         assert_eq!(status.0, "present");
 
-        // Wait for blocking task to finish and verify permit is released
-        tokio::time::sleep(Duration::from_millis(220)).await;
+        // Release the blocking thread and wait for it to signal completion (no clock wait)
+        let notified = finished_notify.notified();
+        {
+            let (lock, cvar) = &*release_gate;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *released = true;
+            cvar.notify_all();
+        }
+        notified.await;
+
+        // Wait briefly on task yield for the blocking closure to drop `_held_permit` after returning
+        for _ in 0..100 {
+            if svc.available_permits() == GENERATION_CONCURRENCY_LIMIT {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         assert_eq!(slow_proc.finished.load(Ordering::SeqCst), 1);
         assert_eq!(svc.available_permits(), GENERATION_CONCURRENCY_LIMIT);
     }
