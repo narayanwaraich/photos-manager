@@ -2220,10 +2220,9 @@ async fn locked_file_probe() {
         .expect("scan 1"),
     );
     let id1 = read_identity(&fix.pool, "a.jpg").await;
-    println!(
-        "PROBE_SCAN_1: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
-        c1.new, c1.changed, c1.unchanged, c1.moved, c1.marked_missing, id1
-    );
+    assert_eq!(c1.new, 3, "scan 1 should find 3 new files");
+    assert_eq!(c1.changed, 0, "scan 1 should have 0 changed");
+    assert!(id1.is_some(), "scan 1 should record a.jpg file_identity");
 
     // 2. Lock a.jpg exclusively (share mode 0) and keep the handle open across scan 2
     let locked_handle = fs::OpenOptions::new()
@@ -2244,9 +2243,17 @@ async fn locked_file_probe() {
         .expect("scan 2"),
     );
     let id2 = read_identity(&fix.pool, "a.jpg").await;
-    println!(
-        "PROBE_SCAN_2: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
-        c2.new, c2.changed, c2.unchanged, c2.moved, c2.marked_missing, id2
+    assert_eq!(c2.new, 0);
+    assert_eq!(
+        c2.changed, 0,
+        "locked file with unchanged size/mtime must not report changed"
+    );
+    assert_eq!(c2.unchanged, 3);
+    assert_eq!(c2.moved, 0);
+    assert_eq!(c2.marked_missing, 0);
+    assert_eq!(
+        id2, id1,
+        "stored file_identity must be preserved when locked read returns None"
     );
 
     // 3. Drop the exclusive handle and run scan 3
@@ -2264,10 +2271,9 @@ async fn locked_file_probe() {
         .expect("scan 3"),
     );
     let id3 = read_identity(&fix.pool, "a.jpg").await;
-    println!(
-        "PROBE_SCAN_3: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
-        c3.new, c3.changed, c3.unchanged, c3.moved, c3.marked_missing, id3
-    );
+    assert_eq!(c3.changed, 0);
+    assert_eq!(c3.unchanged, 3);
+    assert_eq!(id3, id1);
 
     // 4. Fourth scan (unlocked)
     let c4 = counts_from(
@@ -2282,8 +2288,168 @@ async fn locked_file_probe() {
         .expect("scan 4"),
     );
     let id4 = read_identity(&fix.pool, "a.jpg").await;
-    println!(
-        "PROBE_SCAN_4: new={} changed={} unchanged={} moved={} missing={} a_identity={:?}",
-        c4.new, c4.changed, c4.unchanged, c4.moved, c4.marked_missing, id4
-    );
+    assert_eq!(c4.changed, 0);
+    assert_eq!(c4.unchanged, 3);
+    assert_eq!(id4, id1);
+}
+
+#[tokio::test]
+async fn test_missing_or_unreadable_file_identity_is_no_evidence_not_changed() {
+    let fix = setup_fixture().await;
+    let mut conn = fix.pool.acquire().await.expect("acquire");
+    let root_folder_id = database::get_root_folder_id(&mut conn, &fix.root_id)
+        .await
+        .expect("root folder");
+
+    let rel_a = RelPath::from_components(&["a.jpg"]).expect("rel_a");
+    let key_a = rel_a.path_key(PathKeyPolicy {
+        case_sensitive: false,
+    });
+    let native_a = rel_a.native().into_bytes();
+
+    // 1. Insert file with Some("id-1")
+    let out1 = database::process_file_entry(
+        &mut conn,
+        &database::FileEntryParams {
+            root_id: &fix.root_id,
+            folder_id: &root_folder_id,
+            name: "a.jpg",
+            extension: Some("jpg"),
+            rel_path_display: "a.jpg",
+            rel_path_native: &native_a,
+            path_key: &key_a,
+            size_bytes: 100,
+            modified_at_ms: 5000,
+            created_at_ms: Some(4000),
+            file_identity: Some("id-1"),
+            is_supported_media: true,
+            asset_format: Some("jpeg"),
+            scan_generation: "gen1",
+            now_ms: 10000,
+        },
+    )
+    .await
+    .expect("insert a.jpg");
+    assert_eq!(out1, database::FileProcessOutcome::New);
+
+    // 2. Rescan same size/mtime with None identity -> Unchanged, stored identity kept
+    let out2 = database::process_file_entry(
+        &mut conn,
+        &database::FileEntryParams {
+            root_id: &fix.root_id,
+            folder_id: &root_folder_id,
+            name: "a.jpg",
+            extension: Some("jpg"),
+            rel_path_display: "a.jpg",
+            rel_path_native: &native_a,
+            path_key: &key_a,
+            size_bytes: 100,
+            modified_at_ms: 5000,
+            created_at_ms: Some(4000),
+            file_identity: None,
+            is_supported_media: true,
+            asset_format: Some("jpeg"),
+            scan_generation: "gen2",
+            now_ms: 20000,
+        },
+    )
+    .await
+    .expect("rescan with None identity");
+    assert_eq!(out2, database::FileProcessOutcome::Unchanged);
+    let stored_after_none: (Option<String>,) =
+        sqlx::query_as("SELECT file_identity FROM files WHERE root_id = ? AND path_key = ?;")
+            .bind(fix.root_id.as_str())
+            .bind(&key_a)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("query identity");
+    assert_eq!(stored_after_none.0.as_deref(), Some("id-1"));
+
+    // 3. Insert b.jpg with NULL identity, then rescan with Some("id-b") -> Unchanged and fills in NULL
+    let rel_b = RelPath::from_components(&["b.jpg"]).expect("rel_b");
+    let key_b = rel_b.path_key(PathKeyPolicy {
+        case_sensitive: false,
+    });
+    let native_b = rel_b.native().into_bytes();
+
+    let out_b1 = database::process_file_entry(
+        &mut conn,
+        &database::FileEntryParams {
+            root_id: &fix.root_id,
+            folder_id: &root_folder_id,
+            name: "b.jpg",
+            extension: Some("jpg"),
+            rel_path_display: "b.jpg",
+            rel_path_native: &native_b,
+            path_key: &key_b,
+            size_bytes: 200,
+            modified_at_ms: 6000,
+            created_at_ms: Some(4000),
+            file_identity: None,
+            is_supported_media: true,
+            asset_format: Some("jpeg"),
+            scan_generation: "gen1",
+            now_ms: 10000,
+        },
+    )
+    .await
+    .expect("insert b.jpg");
+    assert_eq!(out_b1, database::FileProcessOutcome::New);
+
+    let out_b2 = database::process_file_entry(
+        &mut conn,
+        &database::FileEntryParams {
+            root_id: &fix.root_id,
+            folder_id: &root_folder_id,
+            name: "b.jpg",
+            extension: Some("jpg"),
+            rel_path_display: "b.jpg",
+            rel_path_native: &native_b,
+            path_key: &key_b,
+            size_bytes: 200,
+            modified_at_ms: 6000,
+            created_at_ms: Some(4000),
+            file_identity: Some("id-b"),
+            is_supported_media: true,
+            asset_format: Some("jpeg"),
+            scan_generation: "gen2",
+            now_ms: 20000,
+        },
+    )
+    .await
+    .expect("rescan b.jpg with Some identity");
+    assert_eq!(out_b2, database::FileProcessOutcome::Unchanged);
+    let stored_b: (Option<String>,) =
+        sqlx::query_as("SELECT file_identity FROM files WHERE root_id = ? AND path_key = ?;")
+            .bind(fix.root_id.as_str())
+            .bind(&key_b)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("query b identity");
+    assert_eq!(stored_b.0.as_deref(), Some("id-b"));
+
+    // 4. Both Some and differ -> Changed
+    let out_a3 = database::process_file_entry(
+        &mut conn,
+        &database::FileEntryParams {
+            root_id: &fix.root_id,
+            folder_id: &root_folder_id,
+            name: "a.jpg",
+            extension: Some("jpg"),
+            rel_path_display: "a.jpg",
+            rel_path_native: &native_a,
+            path_key: &key_a,
+            size_bytes: 100,
+            modified_at_ms: 5000,
+            created_at_ms: Some(4000),
+            file_identity: Some("id-2"),
+            is_supported_media: true,
+            asset_format: Some("jpeg"),
+            scan_generation: "gen3",
+            now_ms: 30000,
+        },
+    )
+    .await
+    .expect("rescan a.jpg with different Some identity");
+    assert_eq!(out_a3, database::FileProcessOutcome::Changed);
 }
