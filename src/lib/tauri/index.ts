@@ -26,6 +26,7 @@ import {
 
 export * from "./errorCodes";
 export * from "./schemas";
+export * from "./thumbUrl";
 
 /**
  * Common invocation helper for all typed Tauri commands.

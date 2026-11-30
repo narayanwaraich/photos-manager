@@ -136,3 +136,10 @@ Tagged discriminated union on the `kind` field:
   - Images exceeding 200 megapixels are refused via header-only inspection before pixel decoding.
   - Process-wide limit of 2 waiting-and-running generations (and `VIPS_OP_MUTEX` inside libvips) with a 30 s per-generation timeout (`503` without marking `error`; permit stays held until the blocking libvips call finishes because a blocking libvips call cannot be killed).
   - Concurrent requests for the same `(asset_id, kind)` share one detached generation; aborting a WebView request does not cancel the generation.
+
+### Honest Limits (TASK-2A)
+
+- **Serial libvips generation:** `VIPS_OP_MUTEX` still serialises thumbnail generation one at a time inside libvips (parallel benchmark and tuning come in TASK-2B).
+- **First view speed:** The first view of a large uncached folder is slow while thumbnails are generated on demand; subsequent views serve directly from cache.
+- **No cache size cap yet:** Cache size cap and LRU eviction come in TASK-2B.
+- **UI scope:** The Phase 2A grid and viewer support folder filtering, manual windowing, and keyboard navigation (`Esc`, `ArrowLeft`, `ArrowRight`); timeline scrubber, search, folder tree, zoom/pan, and filmstrip are out of scope for 2A.

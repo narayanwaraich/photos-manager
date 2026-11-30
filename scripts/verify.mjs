@@ -132,7 +132,12 @@ runStep(
 runStep(
   "frontend unit tests",
   "node",
-  ["--test", "src/lib/scanText.test.mjs"]
+  [
+    "--test",
+    "src/lib/scanText.test.mjs",
+    "src/lib/gridLayout.test.mjs",
+    "src/lib/tauri/thumbUrl.test.mjs",
+  ]
 );
 
 // 9. AGENTS.md length check (< 12000 chars)

@@ -53,7 +53,11 @@ interface ScanOutcomeState {
   recorded?: boolean;
 }
 
-export function LibraryFolders() {
+interface LibraryFoldersProps {
+  onLibraryChanged?: () => void;
+}
+
+export function LibraryFolders({ onLibraryChanged }: LibraryFoldersProps = {}) {
   const [roots, setRoots] = useState<RootSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [adding, setAdding] = useState(false);
@@ -170,6 +174,7 @@ export function LibraryFolders() {
           setLatestWarnings(res.data.warnings);
         }
         await fetchRoots();
+        onLibraryChanged?.();
       }
     } else {
       setGeneralError(res.error.message);
@@ -212,6 +217,7 @@ export function LibraryFolders() {
       setPreviewingRootId(null);
       setPreviewTargetLabel("");
       await fetchRoots();
+      onLibraryChanged?.();
     } else {
       setGeneralError(res.error.message);
       if (res.error.code === "root_changed_since_preview") {
@@ -312,6 +318,7 @@ export function LibraryFolders() {
             }
             // Quiet refresh roots list to update fileCount, lastScanAtMs, etc. without flickering (R6)
             void fetchRoots({ quiet: true });
+            onLibraryChanged?.();
             break;
 
           case "failed":
@@ -394,6 +401,7 @@ export function LibraryFolders() {
           return next;
         });
         await fetchRoots();
+        onLibraryChanged?.();
       }
     } else {
       setGeneralError(res.error.message);
