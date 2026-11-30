@@ -242,3 +242,78 @@ Run these manual tests to verify Windows filesystem specifics:
    - Ensure the app marks assets as `offline` or `unavailable` without crashing.
    - Verify SQLite database does not record false deletions.
    - Reconnect the drive and ensure availability is restored.
+
+---
+
+## 5. Phase 1 pass: roots, scans, watcher, crash (verified 2026-11-29, `reports/WINDOWS-1.md`)
+
+Run on the laptop with `pnpm tauri dev` (about 60 to 75 minutes). Use plain Command Prompt unless a step says `powershell`. Every step below was run once; "Seen" is what the laptop showed. Repeat at the end of any phase that touches roots, scanning, paths, drives, thumbnails or file operations; add the new steps for that phase at the end of this section.
+
+**Environment (Command Prompt, one window; write all four lines every time):**
+
+```
+cd /d C:\Users\apsar\Projects\photos-manager
+set VIPS_DIR=C:\vips
+set VIPS_LIB_DIR=C:\vips\lib
+set EXIFTOOL_DIR=C:\tools\exiftool
+set PATH=C:\vips\bin;C:\tools\exiftool;%PATH%
+```
+
+**Test folders (type `powershell`, then paste block 1, 2 and 3 one after the other; the characters are built from code numbers so pasting cannot damage them):**
+
+```
+$root = "C:\pm-win-test"
+$jpg  = "C:\Users\apsar\Projects\photos-manager\tests\fixtures\generated\image_orientation_1.jpg"
+$png  = "C:\Users\apsar\Projects\photos-manager\tests\fixtures\generated\image_plain.png"
+Test-Path $jpg, $png
+```
+
+Expect `True` and `True`. Block 2 (root `paths`, 3 photos):
+
+```
+New-Item -ItemType Directory -Path "$root\paths\plain" -Force | Out-Null
+Copy-Item $jpg "$root\paths\plain\a.jpg"
+$jp    = [string][char]0x5199 + [string][char]0x771F
+$cafe  = "caf" + [char]0xE9
+$ru    = -join ([char]0x0442, [char]0x0435, [char]0x0441, [char]0x0442)
+$uni   = $jp + "_2026_" + $cafe + "_" + $ru
+$emoji = [char]::ConvertFromUtf32(0x1F4F8)
+$uml   = "foto_" + [char]0xFC + "mlaut_" + $emoji + ".jpg"
+New-Item -ItemType Directory -Path "$root\paths\$uni" -Force | Out-Null
+Copy-Item $jpg "$root\paths\$uni\$uml"
+$deep = "\\?\C:\pm-win-test\paths\long"
+for ($i = 1; $i -le 10; $i++) { $deep = $deep + "\nested_folder_name_segment_12345" }
+[System.IO.Directory]::CreateDirectory($deep) | Out-Null
+[System.IO.File]::Copy($jpg, "$deep\test_image.jpg")
+($deep + "\test_image.jpg").Length
+```
+
+Expect `374`. Block 3 (root `big`, 60,000 files; wait for the prompt to come back):
+
+```
+foreach ($f in 1..60) {
+  $d = "$root\big\folder_$f"
+  New-Item -ItemType Directory -Path $d -Force | Out-Null
+  foreach ($i in 1..1000) { [System.IO.File]::Copy($png, "$d\img_$i.png") }
+}
+(Get-ChildItem "$root\big" -Recurse -File | Measure-Object).Count
+```
+
+Expect `60000`. Then `exit`, open a second Command Prompt (window #2) and run `pnpm tauri dev` in the first.
+
+| # | Do | Expect (seen on 2026-11-29) |
+|---|---|---|
+| W1 | Start the app. | One window, heading "Library Folders", no raw error text, no window behind a dialog. "Checking..." may flash on a root at start (risk 71). |
+| W2 | Add `C:\pm-win-test\paths` (Add folder..., type the path in the address bar). Scan. | Card shows 0 files, no badge, until the scan. Then `3 new, 0 changed, 0 unchanged, 0 moved, 0 marked missing`, 0 warnings, 3 files, 13 folders. |
+| W3 | Scan again. Then in PowerShell open `a.jpg` exclusively: `$fs = [System.IO.File]::Open("C:\pm-win-test\paths\plain\a.jpg", "Open", "ReadWrite", "None")`, Scan, then `$fs.Close()`, Scan. | Rescan `3 unchanged`. Locked scan: **probe**. Seen `1 changed, 2 unchanged` (finding F1, risk 75; TASK-2A Part 0). Never acceptable: missing, a crash. After unlock expect `3 unchanged`. |
+| W4 | `copy` a.jpg to b.jpg in `paths\plain`. | Within about 10 s an orange "Changes detected since the last scan" and an orange Scan button (seen 3.6 s). Scan clears it. |
+| W4b | Tick "Automatically scan changed folders", copy another file. | Ticking scans old roots first (24 h reconciliation, one at a time), then the changed one; lines read "Started automatically at HH:MM:SS". Unticked: nothing starts by itself (wait 3 minutes). |
+| W5 | `ren C:\pm-win-test\paths paths-renamed` (box ticked). | Windows renames silently (the watcher does not block it). Within about 10 s a red "Not available" badge, Check again, Find folder..., Scan disabled, the old count kept, no automatic scan. Find folder... to the new name: normal card, `unchanged`. |
+| W5b | In PowerShell copy `a.jpg` to `café.jpg` written as one character (0xE9) and as "e" plus 0x301. Scan. | One file added, the second spelling skipped: warning "A file or folder with an equivalent comparison key already exists in this folder." |
+| W6 | Add `C:\pm-win-test\big`. Stopwatch. Scan. | `60000 new`, 0 warnings, 60000 files, 60 folders. Seen 1 min 36 s (624 files/s; spec target at least 300). |
+| W7 | `del C:\pm-win-test\big\folder_1\img_1.png`. In window #2 type `taskkill /F /IM photos-manager.exe` without Enter. Scan; at 5,000 to 40,000 files press Enter. Start the app again. | `SUCCESS ... terminated`. After restart: count unchanged (60000), yellow "The last scan did not finish (the app closed). Press Scan to run it again." Scan: `1 marked missing`, count 59999, "Missing means..." sentence. Scan again: `0 marked missing`. Write down the number of tries and the progress number at the kill. |
+| W8 | USB stick (`E:`): add `E:\pm-usb-test` with 3 files, Scan. Eject. Check again. Plug back in, Check again, Scan. | Eject: red "Not available" within about 10 s, Scan disabled, count kept, no crash. Back: normal card; `3 unchanged`. The card says "Internal" for a USB hard disk (risk 76, known). |
+| W9 | Idle: Task Manager, Details tab, `photos-manager.exe` and `msedgewebview2.exe`. Display scale 125 % and 150 %. Dark theme. | CPU 0 to 1 %. Note which column the memory figure is. Nothing cut off at either scale; text readable in dark mode. |
+| W10 | Remove `big` (stopwatch), then `paths` and the USB root. Close the app. `rmdir /s /q "\\?\C:\pm-win-test"` (paste it alone, on an empty prompt), `rmdir /s /q E:\pm-usb-test`, `dir C:\ \| findstr pm-win`, `git status --short`. | Remove well under 5 seconds (more than 30 is a FAIL; write the number down). The last two commands print nothing. |
+
+**Lessons for the next pass.** (1) Put a time on every result line a step compares (done for automatic scans; manual scans in TASK-2A). (2) Write numbers down at the moment (the Remove time was lost). (3) Paste long commands alone on an empty prompt: a half-typed line makes the output unreadable.
