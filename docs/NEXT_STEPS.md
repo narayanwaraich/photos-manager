@@ -1,33 +1,33 @@
-# Next steps (written 2026-11-30, after the Windows manual pass)
+# Next steps (sync-31, written 2026-12-01, after the TASK-2A review, round 1)
 
-**Where we are.** The Windows pass is reviewed (`reports/WINDOWS-1.md`): **Phase 1 is complete** (gate ACCEPT, with findings). Nothing was lost or wrongly marked missing; the laptop scanned 60,000 files in 1 min 36 s. Main is at sync-29 (`fc96b59`). This session wrote sync-30 and the first Phase 2 task, **TASK-2A**.
+**This file is `NEXT_STEPS-31.md`. The identical live copy is `NEXT_STEPS.md`. Older ones: `NEXT_STEPS-29.md`, `NEXT_STEPS-30.md` (backfilled from Git), and `git log --oneline -- docs/NEXT_STEPS.md`. From now on every file in a sync has its sync number in its name.**
 
-**Order:** Part A (Mac, about 5 minutes: commit sync-30 and tag Phase 1), Part B (Mac, about 10 minutes: create the branch and start the agent), Part C (what to bring to the next session). The laptop is not needed again until the TASK-2A manual check.
+**Where we are.** TASK-2A is reviewed: **FIX (small to medium)**, details in `reports/REVIEW-2A-31.md`. The code design is sound and the scope is clean. Three things need work: (1) your laptop's `pnpm verify` is red on one HEIC test, and I do not yet know why; (2) the grid never retries a tile that failed once (I found this by reading the code, not by running it); (3) the report's evidence has the same slips as 1G round 1. The agent's round-2 list is short (R1 to R8 in the review).
 
-## Your answers, and what I did with them
-
-1. **"tries needed: what do you mean?" (W7).** My wording was poor. The step asked you to type `taskkill` without pressing Enter, start a scan, and press Enter while it was running. "Tries" meant: how many times you had to repeat that before the kill really landed in the middle of a scan. Your screenshot shows it landed the first time (the yellow "did not finish" text only appears if a scan was running), so I recorded **1 try**.
-2. **"15.39 seconds" (W4).** That was the clock time on the screen, 15:39:31, not a duration. Nobody can say how long the automatic scan waited, because ticking the box first scanned your two old folders (Narayan at 15:36:38, Research Project and then `paths` at 15:39:31) one after the other. The lines show only start times, so I cannot say which scan used the almost three minutes in between. You explained it correctly. It is not a bug, but it is surprising, so it is risk 78 in STATUS.
-3. **W10 (Remove time forgotten).** No problem. I marked that step "weak evidence" and closed the risk anyway, because the same code was measured on the Mac. You will time it again in the next Windows pass.
-4. **W9 memory ("0, sometimes 4K, 8K, 22K").** I cannot tell which column that was, so I asked in Q4 below. It does not block anything.
-5. **Part A of your sheet.** The `git log` you pasted from the Mac shows `fc96b59`, `b017213`, `af583ec`, the same as the laptop. Good.
+**Order:** Part A (Mac, about 10 minutes: commit sync-31 and give the branch the review), Part B (laptop, about 20 minutes: the facts I need about the HEIC failure, plus the 30-run loop), Part C (both machines: the manual checks with an answer sheet; can be done while the agent works), Part D (Antigravity: round 2), Part E (what to bring next).
 
 ## What I need to know that you have not told me
 
-None of these blocks the next step; answer them in the next session if you remember (it is fine to say "don't remember").
+1. **Which libvips is in `C:\vips` on the laptop?** (the stock zip, or the pinned HEVC one). Part B collects the facts; you do not have to know.
+2. **Does a root on the laptop (Narayan, Research Project) contain HEIC photos?** If the stock libvips is in use, I predict those photos are now marked `error` in the laptop's catalogue (risk 82).
+3. **Per manual check on Windows: what happened?** Your earlier answers said "all run", with no result per check and no screenshots. I cannot use them yet. Part C has an answer sheet.
+4. **Did the Mac `pnpm verify` on the final code pass?** I have not seen its tail or the `gh run list` output. Part A asks for them.
+5. **Is the `phase-1-complete` tag on the remote?** Part A prints it.
 
-- **Q1.** The first `pnpm tauri dev` after the pull printed `process didn't exit successfully (exit code: 1)`. Did a window open? Was there an error box? Or did you close the window yourself?
-- **Q2.** In W5b (the two spellings of "café"), how many times did you press Scan, and what did the first result line say? (Your screenshot shows `7 unchanged`, so an earlier scan had already added the 7th file.)
-- **Q3.** W8: after you plugged the USB drive back in, did **Check again** make the red badge go away, and did Scan say `3 unchanged`?
-- **Q4.** W9: in Task Manager, which tab and column showed "4K, 8K, 22K", and for which process? And what does the Processes tab show for Photos Manager while idle (in MB)?
-- **Q5.** W10: about how long did Remove of `big` take (instant, a few seconds, more than 10 seconds)?
-- **D41 to D44 (optional veto).** I made four small decisions for TASK-2A and wrote them in STATUS as "Proposed": thumbnails are made when you look at a tile (not during the scan); the grid is built by hand with no new package; the first task starts by finding out why a locked file counted as "changed"; manual scans show a finish time. If any of them worries you, tell me before you start Part B.
+## Your answers, and what I did with them
 
-One finding to know about: I found that `pnpm verify` and CI have **never run the small frontend tests** from 1G (`src/lib/scanText.test.mjs`); they only ran when someone typed `node --test` by hand. TASK-2A Part 0 fixes that. This is my review's gap (I accepted "4 tests pass" without checking where they run), not yours.
+- **Q1 (first `pnpm tauri dev` exit code 1):** you closed the window yourself. Risk 77 closed.
+- **Q2 (W5b scan count):** not remembered. No action.
+- **Q3 (W8):** Check again made the red badge go away. Closed.
+- **Q4 (memory):** the idle Task Manager screenshot shows the `photos-manager` group of 7 processes at 47.8 MB, 0 % CPU. That is an idle number; the task wanted the number while scrolling. Part C asks for it.
+- **Q5 (Remove of `big`):** "a few seconds, longer than on the Mac". Weak evidence; accepted.
+- **Versioning request:** done as D45. Every file in this zip has `-31` in its name (the live STATUS, NEXT_STEPS and AGENT_PROFILE also exist unnumbered because the agent reads those names). The sync-29 and sync-30 copies of STATUS and NEXT_STEPS are in the zip, taken from Git. To open any version later: `git show <commit>:docs/NEXT_STEPS.md`, or open `docs/NEXT_STEPS-30.md` in the repo.
+- **Files from the repo:** I cloned `task/2A` myself this time and read the code, so you do not need to attach source files.
 
-## Part A: sync-30 (Mac, about 5 minutes)
+## Part A: sync-31 (Mac, about 10 minutes)
 
-Save `sync-30.zip` to `~/Downloads/`. It has six files: `docs/STATUS.md`, `docs/windows-validation.md`, `docs/NEXT_STEPS.md` (this file), `docs/LEARNING-lesson17.md`, `reports/WINDOWS-1.md`, `tasks/TASK-2A-thumbnails-and-grid.md`.
+Save `sync-31.zip` to `~/Downloads/`. It has 12 files in `docs/` and `reports/`:
+`docs/STATUS.md`, `docs/STATUS-31.md`, `docs/STATUS-29.md`, `docs/STATUS-30.md`, `docs/NEXT_STEPS.md`, `docs/NEXT_STEPS-31.md`, `docs/NEXT_STEPS-29.md`, `docs/NEXT_STEPS-30.md`, `docs/AGENT_PROFILE.md`, `docs/AGENT_PROFILE-31.md`, `docs/LEARNING-lesson18-31.md`, `reports/REVIEW-2A-31.md`.
 
 ```bash
 cd ~/Desktop/Projects/photos-manager
@@ -36,73 +36,210 @@ git pull
 git status --short
 ```
 
-Expected: `Already up to date.` and nothing printed by `git status --short`. If something is printed, stop and send me the output.
+Expected: `Already up to date.` (or a fast-forward) and nothing printed by `git status --short`. If something is printed, stop and send me the output.
 
 ```bash
-unzip -o ~/Downloads/sync-30.zip -d ~/Desktop/sync-30-unpacked
-cp ~/Desktop/sync-30-unpacked/docs/STATUS.md docs/STATUS.md
-cp ~/Desktop/sync-30-unpacked/docs/windows-validation.md docs/windows-validation.md
-cp ~/Desktop/sync-30-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
-cp ~/Desktop/sync-30-unpacked/docs/LEARNING-lesson17.md docs/LEARNING-lesson17.md
-cp ~/Desktop/sync-30-unpacked/reports/WINDOWS-1.md reports/WINDOWS-1.md
-cp ~/Desktop/sync-30-unpacked/tasks/TASK-2A-thumbnails-and-grid.md tasks/TASK-2A-thumbnails-and-grid.md
+unzip -o ~/Downloads/sync-31.zip -d ~/Desktop/sync-31-unpacked
+cp ~/Desktop/sync-31-unpacked/docs/STATUS.md docs/STATUS.md
+cp ~/Desktop/sync-31-unpacked/docs/STATUS-31.md docs/STATUS-31.md
+cp ~/Desktop/sync-31-unpacked/docs/STATUS-30.md docs/STATUS-30.md
+cp ~/Desktop/sync-31-unpacked/docs/STATUS-29.md docs/STATUS-29.md
+cp ~/Desktop/sync-31-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
+cp ~/Desktop/sync-31-unpacked/docs/NEXT_STEPS-31.md docs/NEXT_STEPS-31.md
+cp ~/Desktop/sync-31-unpacked/docs/NEXT_STEPS-30.md docs/NEXT_STEPS-30.md
+cp ~/Desktop/sync-31-unpacked/docs/NEXT_STEPS-29.md docs/NEXT_STEPS-29.md
+cp ~/Desktop/sync-31-unpacked/docs/AGENT_PROFILE.md docs/AGENT_PROFILE.md
+cp ~/Desktop/sync-31-unpacked/docs/AGENT_PROFILE-31.md docs/AGENT_PROFILE-31.md
+cp ~/Desktop/sync-31-unpacked/docs/LEARNING-lesson18-31.md docs/LEARNING-lesson18-31.md
+cp ~/Desktop/sync-31-unpacked/reports/REVIEW-2A-31.md reports/REVIEW-2A-31.md
 git status --short
 ```
 
-Expected, exactly these six lines (the order may differ):
+Expected, exactly these 12 lines (the order may differ):
 
 ```
+ M docs/AGENT_PROFILE.md
  M docs/NEXT_STEPS.md
  M docs/STATUS.md
- M docs/windows-validation.md
-?? docs/LEARNING-lesson17.md
-?? reports/WINDOWS-1.md
-?? tasks/TASK-2A-thumbnails-and-grid.md
+?? docs/AGENT_PROFILE-31.md
+?? docs/LEARNING-lesson18-31.md
+?? docs/NEXT_STEPS-29.md
+?? docs/NEXT_STEPS-30.md
+?? docs/NEXT_STEPS-31.md
+?? docs/STATUS-29.md
+?? docs/STATUS-30.md
+?? docs/STATUS-31.md
+?? reports/REVIEW-2A-31.md
 ```
 
-If the unzip folder is laid out differently, run `find ~/Desktop/sync-30-unpacked -type f` and send me the output. If any other file name appears, stop and ask. Then:
+If the unzip folder is laid out differently, run `find ~/Desktop/sync-31-unpacked -type f` and send me the output. If any other file name appears, stop and ask. Then:
 
 ```bash
-git add docs/STATUS.md docs/windows-validation.md docs/NEXT_STEPS.md docs/LEARNING-lesson17.md reports/WINDOWS-1.md tasks/TASK-2A-thumbnails-and-grid.md
+git add docs/STATUS.md docs/STATUS-31.md docs/STATUS-30.md docs/STATUS-29.md docs/NEXT_STEPS.md docs/NEXT_STEPS-31.md docs/NEXT_STEPS-30.md docs/NEXT_STEPS-29.md docs/AGENT_PROFILE.md docs/AGENT_PROFILE-31.md docs/LEARNING-lesson18-31.md reports/REVIEW-2A-31.md
 git status --short
-git commit -m "docs: sync-30, Windows pass accepted, Phase 1 complete, TASK-2A, lesson 17 [skip ci]"
-git tag phase-1-complete
+git commit -m "docs: sync-31, review 2A round 1 (FIX), every file versioned, lesson 18 [skip ci]"
 git push origin main
-git push origin phase-1-complete
 git log --oneline -3
+git tag --list phase-1-complete
+git ls-remote --tags origin phase-1-complete
 ```
 
-Expected: the second `git status --short` shows the same six files with `M` or `A` in the first column; the last command's top line starts with a new id, says `docs: sync-30`, and shows `(HEAD -> main, tag: phase-1-complete, origin/main)`; the next line is `fc96b59`.
+Expected: the second `git status --short` shows the same 12 files with `M` or `A` in the first column; `git log` top line says `docs: sync-31`, the next is `0e38c79` (sync-30); `git tag --list` prints `phase-1-complete`; `git ls-remote` prints one line ending in `refs/tags/phase-1-complete`. If either tag line prints nothing, run `git tag phase-1-complete 0e38c79` and `git push origin phase-1-complete`, and tell me.
 
-## Part B: start TASK-2A (Mac, then Antigravity)
-
-TASK-2A is about 6,000 changed lines in three commits (Part 0, Theme A, Theme B). It is smaller than 1G on purpose: 1G needed three rounds, and my own rule says to shrink after that.
+Now give the branch the review, and run the Mac `pnpm verify` on the final code (I have not seen it):
 
 ```bash
-cd ~/Desktop/Projects/photos-manager
-git checkout main
+git checkout task/2A
 git pull
+git merge main -m "merge main (sync-31 docs) into task/2A [skip ci]"
+git push origin task/2A
+git log --oneline -4
+pnpm install
+pnpm verify > ~/Desktop/verify-2A-mac.txt 2>&1
+echo "exit code: $?"
+tail -30 ~/Desktop/verify-2A-mac.txt
 git status --short
-git checkout -b task/2A
-git push -u origin task/2A
-git branch --show-current
+gh run list --branch task/2A --limit 10
 ```
 
-Expected: `git status --short` prints nothing, the last command prints `task/2A`.
+Expected: the merge adds only docs and the review (no conflicts; if Git reports a conflict, stop and send me the output); `exit code: 0`; `git status --short` prints nothing. Keep `~/Desktop/verify-2A-mac.txt` and the `gh run list` output (the full ids, please; do not shorten them).
 
-1. Open Antigravity on the folder `~/Desktop/Projects/photos-manager` and start a **new conversation**.
-2. In the model picker choose **Gemini 4 Hydrogen** and effort **High**.
-3. Paste exactly this:
+## Part B: the laptop facts and the 30-run loop (Command Prompt, about 20 minutes)
+
+These commands change nothing in the repo (the `windows\` folder is where your outputs go).
 
 ```
-Read AGENTS.md and tasks/TASK-2A-thumbnails-and-grid.md. Do exactly that task on branch task/2A.
+cd C:\Users\apsar\Projects\photos-manager
+git fetch
+git checkout task/2A
+git pull
+git log --oneline -4
+set VIPS_DIR=C:\vips
+set VIPS_LIB_DIR=C:\vips\lib
+set EXIFTOOL_DIR=C:\tools\exiftool
+set PATH=C:\vips\bin;C:\tools\exiftool;%PATH%
+if not exist windows mkdir windows
+```
+
+Expected: the top `git log` line is the merge commit from Part A (`merge main (sync-31 docs) into task/2A`), then `db2762e`.
+
+**B1. Facts about the laptop's libvips.** Run these lines one after another:
+
+```
+echo === vips version > windows\vips-facts-2A.txt
+C:\vips\bin\vips.exe --version >> windows\vips-facts-2A.txt 2>&1
+echo === vips config >> windows\vips-facts-2A.txt
+C:\vips\bin\vips.exe --vips-config >> windows\vips-facts-2A.txt 2>&1
+echo === DLL names that mention heif, de265, x265 or aom >> windows\vips-facts-2A.txt
+dir /b C:\vips\bin | findstr /i "heif de265 x265 aom" >> windows\vips-facts-2A.txt
+echo === direct decode of the fixture >> windows\vips-facts-2A.txt
+C:\vips\bin\vips.exe copy tests\fixtures\generated\image_orientation_6.heic windows\heic-direct-2A.png >> windows\vips-facts-2A.txt 2>&1
+echo exit code %ERRORLEVEL% >> windows\vips-facts-2A.txt
+echo === REQUIRE_HEIC is [%REQUIRE_HEIC%] >> windows\vips-facts-2A.txt
+type windows\vips-facts-2A.txt
+```
+
+If `--vips-config` prints an error instead of a list, that is fine; keep the file and tell me. If a line says "is not recognized", send me the screen.
+
+**B2. The failing test alone, with all its output** (the two other tests no longer mix their warnings into it):
+
+```
+cargo test --manifest-path src-tauri\Cargo.toml thumbnail_of_orientation_6 -- --nocapture --test-threads=1 > windows\heic-test-2A.txt 2>&1
+echo exit code %ERRORLEVEL%
+```
+
+Expected: `exit code 101` if the failure repeats (that is what I expect), `0` if it passes alone (that would also be information).
+
+**B3. The 30-run loop of the concurrency test** (the task asked for this test, not the timing test you ran before):
+
+```
+if exist windows\loop-concurrency-2A.txt del windows\loop-concurrency-2A.txt
+for /L %i in (1,1,30) do @cargo test --manifest-path src-tauri\Cargo.toml concurrent_requests_for_one_asset_generate_once >> windows\loop-concurrency-2A.txt 2>&1
+findstr /c:"test result: ok. 1 passed" windows\loop-concurrency-2A.txt | find /c /v ""
+git status --short
+```
+
+Expected: the count printed is `30`; `git status --short` prints nothing. It takes a few minutes.
+
+Keep `windows\vips-facts-2A.txt`, `windows\heic-test-2A.txt`, `windows\loop-concurrency-2A.txt`. **Do not install or replace any libvips yet**; once I see the facts I will tell you which one to use and how.
+
+## Part C: the manual checks (Mac and laptop, about 45 minutes each)
+
+You can do these while the agent works in Part D. They test the app on the current code; the round-2 code will differ only in the HEIC test, the retry of failed tiles, and the report. **Check 6 (locked file) is dropped**: the probe test and the no-evidence test pass on your laptop and in Windows CI.
+
+**Set up the test folder.**
+
+Mac:
+
+```bash
+mkdir -p ~/Desktop/pm-2a-check/real
+cp ~/Desktop/Projects/photos-manager/tests/fixtures/generated/corrupt_truncated.jpg ~/Desktop/pm-2a-check/real/zz-truncated.jpg
+```
+
+Laptop (Command Prompt, after the Part B lines):
+
+```
+mkdir C:\pm-2a-check\real
+copy tests\fixtures\generated\corrupt_truncated.jpg C:\pm-2a-check\real\zz-truncated.jpg
+```
+
+Then, in Finder or Explorer, **copy** (not move) 20 to 50 of your real photos into that `real` folder, **including at least one iPhone HEIC**. Note the HEIC file name.
+
+**Start the app.** Mac: `cd ~/Desktop/Projects/photos-manager`, then `pnpm tauri dev`. Laptop: the same command in the Command Prompt window where the four `set` lines were run, inside `C:\Users\apsar\Projects\photos-manager`.
+
+**The checks** (do them in this order; after each, fill the answer sheet below; take the screenshots named):
+
+- **C1.** Add the folder `pm-2a-check\real` and press Scan. Tiles appear. Are they upright? Is the first view slower than a second view (scroll away and back)? **What does the HEIC tile show: the picture, or "Cannot be displayed"?** Screenshot `c1-<machine>`.
+- **C2.** Scroll the large root (Research Project, 62,874 files): drag the scrollbar slowly from top to bottom and back, about one minute in all. Does it move smoothly? Does any tile stay blank for more than 3 seconds? At the bottom, read the memory figure of Photos Manager (Mac: Activity Monitor, column "Memory", the Photos Manager line and its WebKit lines; laptop: Task Manager, Processes tab, the `photos-manager` group total, column "Memory") **and write down which column and which line**. Screenshot of the memory view.
+- **C3.** Click a tile to open the viewer. Move with the Left and Right arrow keys. Press Esc. Does the viewer close and does focus return to the tile you opened (a visible outline on it)? Screenshot of the viewer.
+- **C4.** In `pm-2a-check\real` the file `zz-truncated.jpg` is there already. After the scan, its tile should say "Cannot be displayed" and the others should be fine. Screenshot `c4-<machine>`.
+- **C5.** Put 5 photos into a new folder on your USB stick, add that folder, press Scan, scroll so their tiles show, then unplug the stick. Do the tiles stay? (cached ones should; uncached ones say "Not available while the folder is offline"; nothing may say deleted or missing.) Plug the stick back in, press **Check again**. **Do the tiles load again?** (I predict they stay "Cannot be displayed": risk 83, from reading the code. Write what you really see.) Screenshots before and after.
+
+**Answer sheet** (copy this into a message, one block per machine):
+
+```
+Machine: Mac | Laptop        (date, time)
+C1: PASS / FAIL / NOT SEEN. Tiles upright: yes/no. First view slower than second: yes/no. HEIC tile shows: picture / "Cannot be displayed". Seconds until the first tiles appeared (rough): . Screenshot:
+C2: PASS / FAIL / NOT SEEN. Smooth: yes/no. Blank tile longer than 3 s: yes/no. Memory figure: ___ MB, line: ___, column: ___. Screenshot:
+C3: PASS / FAIL / NOT SEEN. Arrow keys work: yes/no. Esc closes: yes/no. Focus back on the tile: yes/no. Screenshot:
+C4: PASS / FAIL / NOT SEEN. Truncated tile says "Cannot be displayed": yes/no. Others fine: yes/no. Screenshot:
+C5: PASS / FAIL / NOT SEEN. While unplugged: cached tiles stay: yes/no; uncached say "Not available...": yes/no; anything says deleted or missing: yes/no. After plugging in and Check again: tiles load: yes/no. Screenshots:
+Anything odd (a crash, a freeze, a sentence you did not expect):
+```
+
+When finished: close the app, and clean up. Mac:
+
+```bash
+rm -rf ~/Desktop/pm-2a-check
+```
+
+Laptop (this removes only the test folder you made; the next line should print nothing):
+
+```
+rmdir /s /q C:\pm-2a-check
+dir C:\ | findstr pm-2a-check
+```
+
+Remove the two roots from the app first (the Remove button on each card); otherwise they show "Not available". Do **not** remove Research Project.
+
+## Part D: round 2 for the agent (Antigravity)
+
+Do this **after** Part B (you need the three laptop files).
+
+1. Open Antigravity on `~/Desktop/Projects/photos-manager`, branch `task/2A` (check with `git branch --show-current` in a terminal there), and start a **new conversation**.
+2. Choose **Gemini 4 Hydrogen**, effort **High**.
+3. Paste exactly this, then, under the last line, paste the full text of `windows\vips-facts-2A.txt` and then of `windows\heic-test-2A.txt` (open each in Notepad, select all, copy):
+
+```
+Read AGENTS.md, tasks/TASK-2A-thumbnails-and-grid.md and reports/REVIEW-2A-31.md. Do round 2 of TASK-2A on branch task/2A: only the numbered fixes R1 to R8 in the review, nothing else.
 Effort setting (set by the owner in the picker): high.
-Do not start any other task. When finished, write reports/REPORT-2A.md and stop.
+Update reports/REPORT-2A.md in place (keep the round-1 text, add a "Round 2" section). Do not start any other task. When finished, stop.
+Quote every question you ask the owner and his answer verbatim in the report.
+LAPTOP FILES (raw output from the owner's Windows laptop):
 ```
 
-4. **Questions box rule (from 1G):** if Antigravity asks you something you do not fully understand, copy the question into a chat with me and I will explain it before you answer. Do not pick "recommended" without understanding it.
-5. Part 0 needs the Windows job log from GitHub Actions; the agent will say what it needs. If it asks you to fetch a log, send it to me as well so I can read the raw lines.
-6. When the agent says it is done, run on the Mac:
+4. **Questions box rule:** if Antigravity asks you something you do not fully understand, copy the question into a chat with me before you answer.
+5. When the agent says it is done, run on the Mac:
 
 ```bash
 cd ~/Desktop/Projects/photos-manager
@@ -110,20 +247,39 @@ git fetch
 git checkout task/2A
 git pull
 pnpm install
-pnpm verify
+pnpm verify > ~/Desktop/verify-2A-round2-mac.txt 2>&1
+echo "exit code: $?"
+tail -30 ~/Desktop/verify-2A-round2-mac.txt
 git status --short
-git log --oneline -5
-gh run list --branch task/2A --limit 6
+git log --oneline -8
+gh run list --branch task/2A --limit 10
 ```
 
-Keep the end of the `pnpm verify` output (the last 30 lines), the `git log` lines and the `gh run list` output. Do not do the manual check yet; I will give you the exact commands in the review session, for both machines.
+And on the laptop (the four `set` lines first, in the same window):
 
-## Part C: the next session
+```
+cd C:\Users\apsar\Projects\photos-manager
+git fetch
+git checkout task/2A
+git pull
+set VIPS_DIR=C:\vips
+set VIPS_LIB_DIR=C:\vips\lib
+set EXIFTOOL_DIR=C:\tools\exiftool
+set PATH=C:\vips\bin;C:\tools\exiftool;%PATH%
+if not exist windows mkdir windows
+pnpm verify > windows\verify-2A-round2.txt 2>&1
+echo exit code %ERRORLEVEL%
+git status --short
+```
 
-Open a new session in this Project titled **"TASK-2A review"** and bring: `reports/REPORT-2A.md`, the three outputs from Part B step 6, any Antigravity questions with your answers, and (optional) your answers to Q1 to Q5. If the agent stops early at a green commit, bring that as well; stopping early is allowed by the task.
+Expected on both: `exit code` 0 and an empty `git status --short`. If the laptop is red again, keep the file and send it; that is the information I need.
+
+## Part E: the next session
+
+Open a new session in this Project titled **"TASK-2A review, round 2"** and bring: `reports/REPORT-2A.md` (the updated one), the three laptop files from Part B, the two Mac files (`verify-2A-mac.txt`, `verify-2A-round2-mac.txt`), the laptop's `verify-2A-round2.txt`, the `gh run list` outputs, the filled answer sheets with screenshots (Part C), and any Antigravity questions with your answers. Your answers to the five questions at the top are enough, even short ones ("don't know" is an answer).
 
 **Reminder:** the read-only token behind `DEPS_TOKEN` expires on **2027-02-07**. Renew it in January 2027, or every CI run goes red on purpose.
 
-## Concept of the day (lesson 17, file locks): why "a file in use" is a setting, not a fact
+## Concept of the day (lesson 18, capability checks): "it is installed" is not "it works"
 
-Read `docs/LEARNING-lesson17.md` after Part A (5 minutes, nothing to run). It explains the locked-file result from your W3 test in the app's own terms.
+Read `docs/LEARNING-lesson18-31.md` (5 minutes, nothing to run). It explains your red HEIC test in the app's own terms: a loader is a door, a codec is the key.
