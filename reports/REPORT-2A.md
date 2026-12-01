@@ -1,10 +1,22 @@
 # REPORT-2A: Lock probe, thumbnails on demand, the asset protocol, the first grid and viewer
 
+**Branch:** `task/2A` · **Date:** 2026-12-01 (Round 1: 2026-11-30; Round 2: 2026-12-01)  
+**Final code commit (Round 2):** `66b5373` (Round 1 code commit was `a10b52e`; Round 2 report commit follows `66b5373`)  
+**Last green CI run:** [`46557324037`](https://github.com/narayanwaraich/photos-manager/actions/runs/46557324037) on `66b5373` (all 3 jobs passed: `cargo deny`, `macos-arm64`, `windows-x64`)  
+**Effort (owner-reported):** high  
+**OS tested & attribution:**
+- **Agent (macOS arm64):** ran local `pnpm verify`, `cargo deny check`, R1–R3 mutation proofs on `66b5373`, 30/30 `concurrent_requests_for_one_asset_generate_once` loop on `66b5373`, `640×480` fixture speed measurements (Round 1), 100k-asset `EXPLAIN QUERY PLAN` scale test, and `REVIEW_CHECKLIST.md §2` greps.
+- **GitHub Actions CI (`46557324037` on `66b5373`):** ran `cargo deny`, `macos-arm64` (`pnpm verify` + unsigned `.app` packaging + clean-env `--smoke-test` with `REQUIRE_HEIC=1`), and `windows-x64` (`pnpm verify` + `.exe` installer packaging + clean-env `--smoke-test` with `REQUIRE_HEIC=1` and pinned HEVC libvips).
+- **Owner's Windows laptop (`10.0.26300.10075`):** the Part 0 locked-file probe (`83f4bfe`), the Round 1 `verify-2A.txt` / `LAPTOP FILES` diagnostics, the Round 2 laptop `pnpm verify` re-run on `66b5373`, and the interactive `pnpm tauri dev` manual checks (1)–(5) are the **owner's**, not the agent's.
+- **Not tested:** interactive `pnpm tauri dev` UI walkthroughs (1)–(5) on macOS or Windows; 12–24 MP real-photo thumbnail benchmarks on macOS or Windows laptop; Round 2 `pnpm verify` on the owner's Windows laptop (pending owner run on `66b5373` per R1.5).
+
+<!-- Round 1 header (kept intact for reference):
 **Branch:** `task/2A` · **Date:** 2026-11-30  
 **Final code commit:** `a10b52e` (commit immediately preceding this report commit on `task/2A`)  
 **Last green CI run:** [`46347842140`](https://github.com/narayanwaraich/photos-manager/actions/runs/46347842140) on `a10b52e` (all 3 jobs passed)  
 **Effort (owner-reported):** high  
 **OS tested:** macOS arm64 (local `pnpm verify`, `cargo deny`, benchmarks, 100k scale & concurrency tests; CI tests, unsigned `.app` packaging, smoke test) and Windows x64 (CI tests, `.exe` installer packaging, smoke test; Part 0 locked-file probe run on owner's Windows laptop `10.0.26300.10075`). **Not tested:** interactive `pnpm tauri dev` UI walkthroughs (1)–(6) on macOS or Windows; 12–24 MP real-photo thumbnail benchmarks on Windows laptop.
+-->
 
 ---
 
@@ -421,3 +433,816 @@ Neither plan uses `USE TEMP B-TREE FOR ORDER BY`. This test passed both standalo
 3. **Tuple pattern matching in `match`:** Matching `(params.file_identity, existing_identity.as_deref())` handles all four `Option` combinations exhaustively so missing `None` evidence is never treated as a file change ([scan.rs:191-194](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/scan.rs#L191-L194)).
 4. **Const-generic slice chunking (`as_chunks::<2>()`) and `?` propagation:** Validating hex cursor pairs with `as_chunks::<2>()` decodes bytes safely with zero allocations per pair while propagating `CatalogError::InvalidCursor` cleanly on bad input ([catalog.rs:94-118](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/commands/catalog.rs#L94-L118)).
 5. **Domain-to-IPC error conversion (`From<CatalogueError> for IpcError`):** Implementing Rust's `From` trait lets Tauri commands convert internal database/cursor errors into fixed-message DTOs via `?` without ever leaking paths or raw SQLite errors ([error.rs:172-178](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/commands/error.rs#L172-L178)).
+
+
+---
+
+## Round 2 (fixes R1 to R8, final code commit `66b5373`)
+
+### R1. Honest HEIC Test Probe & Laptop Failure Cause
+
+#### 1. Cause from `LAPTOP FILES` (owner's Windows laptop)
+From the raw `LAPTOP FILES` output supplied by the owner:
+- `vips --version`: `vips-8.18.6`
+- `vips config`: `HEIC/AVIF load/save with libheif: true (dynamic module: false)`
+- DLLs mentioning `heif`, `de265`, `x265`, or `aom`: only `libaom.dll` and `libheif.dll` (**no `libde265.dll`**).
+- Direct `vips` CLI decode of `tests\fixtures\generated\image_orientation_6.heic` fails with:
+  ```text
+  heif: Error while loading plugin: Support for this compression format has not been built in (11.6003)
+  vips2png: unable to write to target windows\heic-direct-2A.png
+  exit code 1
+  ```
+- `REQUIRE_HEIC` is unset (`[%REQUIRE_HEIC%]`).
+
+This proves the laptop's `C:\vips` holds a libvips build whose `libheif.dll` has `libaom.dll` (AVIF) so `heifload` is registered, but **lacks an HEVC decoder (`libde265`)**. It is not a path or permission issue.
+
+#### 2. Test-only HEIC decode probe (`src-tauri/src/image_pipeline/vips.rs`)
+- Added `can_decode_heic_fixture(processor, fixture_path)` inside `#[cfg(test)] mod tests` ([vips.rs:625-643](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L625-L643)), probing real decode on `image_orientation_6.heic` into a temporary directory (no production code changed).
+- In `thumbnail_of_orientation_6_jpeg_and_heic_is_upright` ([vips.rs:645-691](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L645-L691)):
+  - When `REQUIRE_HEIC=1` (as set in CI on both `macos-arm64` and `windows-x64`), `assert!(can_decode_heic, ...)` fails hard if the probe fails, and the full `240×320` upright HEIC test runs.
+  - When `REQUIRE_HEIC` is unset and the probe returns `false`, it prints `SKIPPED HEIC half: this libvips cannot decode the fixture` and the JPEG half still runs and passes.
+- Also updated the `#[ignore]` benchmark `measure_thumbnail_generation_speed_on_fixtures` ([vips.rs:782](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L782)) to use `can_decode_heic_fixture`.
+- **Pending laptop verification (R1.5):** the owner will paste the laptop's `pnpm verify` result on `66b5373` next session; R1 is only closed when that laptop run is green.
+
+#### 3. R1 Probe Mutation & Non-Strict Skip Check
+With `can_decode_heic_fixture` temporarily mutated to return `false`:
+
+```text
+$ cargo test --manifest-path src-tauri/Cargo.toml thumbnail_of_orientation_6_jpeg_and_heic_is_upright -- --nocapture
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.04s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-8f486d04dd8885ce)
+
+running 1 test
+SKIPPED HEIC half: this libvips cannot decode the fixture
+test image_pipeline::vips::tests::thumbnail_of_orientation_6_jpeg_and_heic_is_upright ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.08s
+```
+
+With `REQUIRE_HEIC=1` and the same mutation (`can_decode_heic_fixture` forced `false`):
+
+```text
+$ REQUIRE_HEIC=1 cargo test --manifest-path src-tauri/Cargo.toml thumbnail_of_orientation_6_jpeg_and_heic_is_upright -- --nocapture
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.57s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-8f486d04dd8885ce)
+
+running 1 test
+
+thread 'image_pipeline::vips::tests::thumbnail_of_orientation_6_jpeg_and_heic_is_upright' (5515274) panicked at src/image_pipeline/vips.rs:653:13:
+REQUIRE_HEIC=1 but this libvips cannot decode /Users/narayanwaraich/Desktop/Projects/photos-manager/tests/fixtures/generated/image_orientation_6.heic
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test image_pipeline::vips::tests::thumbnail_of_orientation_6_jpeg_and_heic_is_upright ... FAILED
+
+failures:
+
+failures:
+    image_pipeline::vips::tests::thumbnail_of_orientation_6_jpeg_and_heic_is_upright
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.05s
+
+error: test failed, to rerun pass `--lib`
+```
+
+Reverted `can_decode_heic_fixture` and re-ran with `REQUIRE_HEIC=1`:
+
+```text
+$ REQUIRE_HEIC=1 cargo test --manifest-path src-tauri/Cargo.toml thumbnail_of_orientation_6_jpeg_and_heic_is_upright -- --nocapture
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.04s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-8f486d04dd8885ce)
+
+running 1 test
+test image_pipeline::vips::tests::thumbnail_of_orientation_6_jpeg_and_heic_is_upright ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.10s
+```
+
+#### 4. Every `heifload` / `.heic` / `HEIC` Hit in `src-tauri/src` (`grep -rnE`, since `rg` is blocked in sandbox)
+
+```text
+$ grep -rnE "heifload|\.heic|HEIC" src-tauri/src
+src-tauri/src/watcher/tests.rs:196:        root.join("archive/Family.PHOTOSLIBRARY/originals/0/001.heic"),
+src-tauri/src/image_pipeline/mod.rs:135:    /// Queries whether a particular loader operation (e.g. "jpegload", "pngload", "heifload") is supported.
+src-tauri/src/image_pipeline/vips.rs:361:            "jpegload", "pngload", "webpload", "tiffload", "heifload", "gifload",
+src-tauri/src/image_pipeline/vips.rs:623:    /// Probes whether this libvips build can actually decode the HEIC fixture
+src-tauri/src/image_pipeline/vips.rs:624:    /// (some builds register `heifload` for AVIF without an HEVC decoder).
+src-tauri/src/image_pipeline/vips.rs:626:        if !processor.is_loader_supported("heifload") {
+src-tauri/src/image_pipeline/vips.rs:665:        let heic_fixture = fixtures.join("image_orientation_6.heic");
+src-tauri/src/image_pipeline/vips.rs:666:        let require_heic = std::env::var("REQUIRE_HEIC").as_deref() == Ok("1");
+src-tauri/src/image_pipeline/vips.rs:671:                "REQUIRE_HEIC=1 but this libvips cannot decode {}",
+src-tauri/src/image_pipeline/vips.rs:689:            println!("SKIPPED HEIC half: this libvips cannot decode the fixture");
+src-tauri/src/image_pipeline/vips.rs:778:            ("HEIC", "image_orientation_6.heic"),
+src-tauri/src/image_pipeline/vips.rs:782:            if file.ends_with(".heic") && !can_decode_heic_fixture(&processor, &input) {
+src-tauri/src/smoke.rs:441:    // 5. Test HEIC Decode & Metadata Verification (TASK-0E / TASK-0F)
+src-tauri/src/smoke.rs:442:    let require_heic = std::env::var("REQUIRE_HEIC")
+src-tauri/src/smoke.rs:446:        .map(|p| p.is_loader_supported("heifload"))
+src-tauri/src/smoke.rs:452:        errors.push("REQUIRE_HEIC is set, but heifload is not supported by libvips".to_string());
+src-tauri/src/smoke.rs:455:            "heifload loader not available in libvips".to_string(),
+src-tauri/src/smoke.rs:458:        let heic_fixture_opt = find_fixture("image_orientation_6.heic");
+src-tauri/src/smoke.rs:468:                                "HEIC thumbnail dimensions mismatch: expected 240x320, got {}x{}",
+src-tauri/src/smoke.rs:495:                                                        "HEIC vs JPEG pixel difference exceeded tolerance at (120, 160): channel {}, diff {}, tolerance {}",
+src-tauri/src/smoke.rs:503:                                            errors.push(format!("Failed to sample HEIC thumbnail pixel at (120, 160): {:?}", e1));
+src-tauri/src/smoke.rs:513:                                    errors.push(format!("Failed to open HEIC thumbnail image for pixel comparison: {:?}", e1));
+src-tauri/src/smoke.rs:523:                        // Read HEIC with bundled ExifTool (orientation, camera make)
+src-tauri/src/smoke.rs:534:                                                "ExifTool HEIC orientation mismatch: expected Some(6), got {:?}",
+src-tauri/src/smoke.rs:541:                                                "ExifTool HEIC camera make mismatch: expected Some(\"PhotoCorp\"), got {:?}",
+src-tauri/src/smoke.rs:549:                                            "ExifTool HEIC metadata extraction failed: {:?}",
+src-tauri/src/smoke.rs:566:                            (false, "HEIC decode verification failed".to_string())
+src-tauri/src/smoke.rs:570:                        errors.push(format!("HEIC thumbnail generation failed: {:?}", e));
+src-tauri/src/smoke.rs:571:                        (false, format!("HEIC thumbnail generation failed: {:?}", e))
+src-tauri/src/smoke.rs:576:                errors.push("CRITICAL ERROR: image_orientation_6.heic was not found in application bundle or resources".to_string());
+src-tauri/src/smoke.rs:579:                    "image_orientation_6.heic fixture not found".to_string(),
+src-tauri/src/smoke.rs:587:            "REQUIRE_HEIC is set, but heic_decode_verified is false ({})",
+src-tauri/src/scanner/classify.rs:150:        assert_eq!(classify("test.heic"), Class::Image("heic".to_string()));
+src-tauri/src/scanner/tests.rs:177:    fs::write(portrait.join("person.heic"), b"fake heic").expect("write");
+```
+
+Classification of test hits:
+- `src-tauri/src/watcher/tests.rs:196`: path-ignore unit test; does **not** decode HEIC.
+- `src-tauri/src/scanner/classify.rs:150`: extension classification unit test; does **not** decode HEIC.
+- `src-tauri/src/scanner/tests.rs:177`: writes dummy bytes `b"fake heic"` to test scanner walk; does **not** decode HEIC.
+- `src-tauri/src/image_pipeline/vips.rs:623-690`: `thumbnail_of_orientation_6_jpeg_and_heic_is_upright` probes actual decode first; requires HEVC decode **only** when `REQUIRE_HEIC=1`, otherwise skips the HEIC half cleanly.
+- `src-tauri/src/image_pipeline/vips.rs:778-782`: `measure_thumbnail_generation_speed_on_fixtures` (`#[ignore]` benchmark) probes actual decode first and skips HEIC if undecodable.
+- `src-tauri/src/smoke.rs:441-590`: `--smoke-test` harness (not a `cargo test` unit test); runs HEIC decode **only** when `REQUIRE_HEIC=1`.
+
+---
+
+### R2. Grid & Viewer Failed-Tile Retry State (`thumbState.ts`, `PhotoGrid.tsx`)
+
+- Added pure state-transition module [src/lib/thumbState.ts](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.ts) and unit tests [src/lib/thumbState.test.mjs](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.test.mjs), registered in [scripts/verify.mjs](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/scripts/verify.mjs#L139).
+- Wired into [src/components/PhotoGrid.tsx](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/PhotoGrid.tsx):
+  - **(a) Root offline → available:** `recordTileFailure` stores `availableAtFailure`; both `isTileFailed` (render-time) and `reconcileTileFailures` (`useEffect` on `items` / `visibleRange`) clear any entry where `!availableAtFailure && item.available`, retrying the `<img>` immediately.
+  - **(b) Tile scrolled out of window and back:** `reconcileTileFailures` prunes any failed tile outside `[visibleRange.firstIndex, visibleRange.lastIndex]`, so scrolling back into view mounts and tries the `<img>` once more.
+  - **(c) Viewer preview:** `recordViewerPreviewFailure` and `reconcileViewerPreviewFailure` clear the viewer's failure state on dialog close (`null`), navigation (`assetId` change), version change, or root recovery (`!availableAtFailure && currentItem.available`), plus `onLoad={() => setViewerPreviewFailure(null)}`.
+
+#### R2 Deliberate Mutation Proof (failure flags never cleared) & Revert
+
+Temporarily mutated `reconcileTileFailures`, `isTileFailed`, and `reconcileViewerPreviewFailure` in `src/lib/thumbState.ts` so failed flags are never cleared:
+
+```text
+$ node --test src/lib/thumbState.test.mjs
+✖ failed flag is cleared when root goes from offline to available (0.606666ms)
+✖ failed flag is cleared when tile scrolls out of window and back (0.090958ms)
+✔ clearTileFailure removes failure on successful load (0.07675ms)
+✖ viewer preview failure is cleared on close, navigation, and offline-to-available (0.264583ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 1
+ℹ fail 3
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 133.842042
+
+✖ failing tests:
+
+test at src/lib/thumbState.test.mjs:12:1
+✖ failed flag is cleared when root goes from offline to available (0.606666ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  true !== false
+  
+      at TestContext.<anonymous> (file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.test.mjs:20:10)
+
+test at src/lib/thumbState.test.mjs:24:1
+✖ failed flag is cleared when tile scrolls out of window and back (0.090958ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  true !== false
+  
+      at TestContext.<anonymous> (file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.test.mjs:42:10)
+
+test at src/lib/thumbState.test.mjs:59:1
+✖ viewer preview failure is cleared on close, navigation, and offline-to-available (0.264583ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  + actual - expected
+  
+  + {
+  +   assetId: 'a1',
+  +   availableAtFailure: false,
+  +   version: 1
+  + }
+  - null
+  
+      at TestContext.<anonymous> (file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.test.mjs:68:10)
+```
+*(Stack frames after `at TestContext.<anonymous>` omitted for brevity.)*
+
+Restored `src/lib/thumbState.ts` and re-ran:
+
+```text
+$ node --test src/lib/thumbState.test.mjs
+✔ failed flag is cleared when root goes from offline to available (0.763167ms)
+✔ failed flag is cleared when tile scrolls out of window and back (0.065916ms)
+✔ clearTileFailure removes failure on successful load (0.050792ms)
+✔ viewer preview failure is cleared on close, navigation, and offline-to-available (0.0685ms)
+ℹ tests 4
+ℹ suites 0
+ℹ pass 4
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 120.21725
+```
+
+---
+
+### R3. Theme A Mutations M1–M6 Re-Run on Final Code Commit `66b5373`
+
+All six Theme A mutations were re-run directly against the final code commit `66b5373` and each was reverted cleanly with `git checkout -- <file>` before running the next:
+
+1. **M1 — Remove fingerprint comparison in `DerivativeService::get_or_generate` (`src-tauri/src/image_pipeline/derivatives.rs`):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml derivative_is_regenerated_when_fingerprint_changes -- --nocapture
+   thread 'image_pipeline::derivatives::tests::derivative_is_regenerated_when_fingerprint_changes' (5524263) panicked at src/image_pipeline/derivatives.rs:714:9:
+   assertion `left != right` failed
+     left: [82, 73, 70, 70, 74, 5, 0, 0, 87, 69, 66, 80, ... (1,372 WebP bytes, identical to right)]
+   test image_pipeline::derivatives::tests::derivative_is_regenerated_when_fingerprint_changes ... FAILED
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.12s
+   ```
+   *(Long raw byte-array dump shortened to `[82, 73, 70, 70, ...]`.)* Reverted via `git checkout -- src-tauri/src/image_pipeline/derivatives.rs`.
+
+2. **M2 (exact task M2) — Drop the UUID check on `id_str` in `parse_asset_thumb_request` (`src-tauri/src/image_pipeline/derivatives.rs`):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml protocol_rejects_every_malformed_url -- --nocapture
+   thread 'image_pipeline::derivatives::tests::protocol_rejects_every_malformed_url' (5522095) panicked at src/image_pipeline/derivatives.rs:1027:13:
+   Expected 400 or 404 for GET asset-thumb://localhost/not-a-uuid/thumb_grid, got 503 Service Unavailable
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::protocol_rejects_every_malformed_url ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::protocol_rejects_every_malformed_url
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.00s
+   ```
+   Reverted via `git checkout -- src-tauri/src/image_pipeline/derivatives.rs`.
+
+3. **M3 — Call `mark_asset_error` even when `root_status != RootStatus::Active` (`src-tauri/src/image_pipeline/derivatives.rs`):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml offline_root_returns_404_and_does_not_mark_error -- --nocapture
+   thread 'image_pipeline::derivatives::tests::offline_root_returns_404_and_does_not_mark_error' (5525765) panicked at src/image_pipeline/derivatives.rs:920:9:
+   assertion `left == right` failed: offline root must never mark asset error
+     left: "error"
+    right: "present"
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::offline_root_returns_404_and_does_not_mark_error ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::offline_root_returns_404_and_does_not_mark_error
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.17s
+   ```
+   Reverted via `git checkout -- src-tauri/src/image_pipeline/derivatives.rs`.
+
+4. **M4 — Write WebP straight to `output_str` without temporary file and `std::fs::rename` (`src-tauri/src/image_pipeline/vips.rs`):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml derivative_write_is_atomic_and_leaves_old_file_on_failure -- --nocapture
+   thread 'image_pipeline::vips::tests::derivative_write_is_atomic_and_leaves_old_file_on_failure' (5523050) panicked at src/image_pipeline/vips.rs:615:9:
+   assertion `left == right` failed
+     left: [82, 73, 70, 70, 74, 5, 0, 0, 87, 69, 66, 80, ... (newly written WebP bytes overwrote sentinel)]
+    right: [101, 120, 105, 115, 116, 105, 110, 103, 45, 118, 97, 108, 105, 100, 45, 119, 101, 98, 112, 45, 98, 121, 116, 101, 115]
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::vips::tests::derivative_write_is_atomic_and_leaves_old_file_on_failure ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::vips::tests::derivative_write_is_atomic_and_leaves_old_file_on_failure
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.09s
+   ```
+   *(Long raw byte-array dump on `left` shortened to `[82, 73, 70, 70, ...]`.)* Reverted via `git checkout -- src-tauri/src/image_pipeline/vips.rs`.
+
+5. **M5 — Drop `f.id` from the `ORDER BY` and keyset `<` predicate (`src-tauri/src/database/assets.rs`):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml list_assets_keyset_paging_has_no_gaps_or_repeats_with_equal_mtime -- --nocapture
+   thread 'commands::catalog::tests::list_assets_keyset_paging_has_no_gaps_or_repeats_with_equal_mtime' (5526780) panicked at src/commands/catalog.rs:338:9:
+   assertion `left == right` failed
+     left: 12
+    right: 15
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test commands::catalog::tests::list_assets_keyset_paging_has_no_gaps_or_repeats_with_equal_mtime ... FAILED
+
+   failures:
+
+   failures:
+       commands::catalog::tests::list_assets_keyset_paging_has_no_gaps_or_repeats_with_equal_mtime
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.02s
+   ```
+   Reverted via `git checkout -- src-tauri/src/database/assets.rs`.
+
+6. **M6 — Remove `in_flight` map reuse so concurrent callers spawn duplicate generations (`src-tauri/src/image_pipeline/derivatives.rs`):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml concurrent_requests_for_one_asset_generate_once -- --nocapture
+   thread 'image_pipeline::derivatives::tests::concurrent_requests_for_one_asset_generate_once' (5527890) panicked at src/image_pipeline/derivatives.rs:788:9:
+   assertion `left == right` failed: 8 concurrent requests for the same asset+kind must generate only once
+     left: 8
+    right: 1
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::concurrent_requests_for_one_asset_generate_once ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::concurrent_requests_for_one_asset_generate_once
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 238 filtered out; finished in 0.33s
+   ```
+   Reverted via `git checkout -- src-tauri/src/image_pipeline/derivatives.rs`.
+
+---
+
+### R4. Round 2 Verification, CI Runs, Diff & Mechanical Greps
+
+#### 1. GitHub Actions CI Runs (`gh run list --branch task/2A --limit 10` with full IDs)
+
+```text
+$ gh run list --branch task/2A --limit 10 --json databaseId,status,conclusion,headSha,displayTitle,event,createdAt
+[
+  {
+    "conclusion": "success",
+    "createdAt": "2026-12-01T01:57:01Z",
+    "databaseId": 46557324037,
+    "displayTitle": "fix(2A): probe HEIC decoding in test and retry failed grid/viewer thu…",
+    "event": "push",
+    "headSha": "66b5373edce93c579407d62fb639742a1a32624d",
+    "status": "completed"
+  },
+  {
+    "conclusion": "success",
+    "createdAt": "2026-11-30T03:33:46Z",
+    "databaseId": 46347842140,
+    "displayTitle": "fix(2A): open temp file with write access for Windows sync_all and ba…",
+    "event": "push",
+    "headSha": "a10b52e8cc07084b7b66a4b6864bd46716446c9f",
+    "status": "completed"
+  },
+  {
+    "conclusion": "cancelled",
+    "createdAt": "2026-11-30T03:31:14Z",
+    "databaseId": 46347582756,
+    "displayTitle": "feat(2A): Theme B windowed photo grid, viewer dialog, and frontend tests",
+    "event": "push",
+    "headSha": "04562e56adfd8e6cf3e3eae67c4dbf0042c01c7b",
+    "status": "completed"
+  },
+  {
+    "conclusion": "failure",
+    "createdAt": "2026-11-30T03:25:46Z",
+    "databaseId": 46347011694,
+    "displayTitle": "feat(2A): Theme A on-demand derivatives, asset-thumb protocol, and ca…",
+    "event": "push",
+    "headSha": "a3e8724d07261fe7f361bb0521675c6bce201ae2",
+    "status": "completed"
+  }
+]
+
+$ gh run view 46557324037
+✓ task/2A CI & Packaging Matrix · 46557324037
+Triggered via push about 9 minutes ago
+
+JOBS
+✓ windows-x64 in 8m46s (ID 142335576714)
+✓ macos-arm64 in 3m59s (ID 142335576945)
+✓ Security & License check (cargo deny) in 1m2s (ID 142335577005)
+```
+
+Exact CI job test counts from run `46557324037` on `66b5373`:
+- `macos-arm64` (`ID 142335576945`):
+  ```text
+  test result: ok. 234 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 9.99s
+  ℹ tests 5 / ℹ pass 5 / ℹ fail 0 / ℹ skipped 0
+  ℹ tests 17 / ℹ pass 17 / ℹ fail 0 / ℹ skipped 0
+  ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!
+  ✓ Verified macOS smoke output: heic_decode_verified == true (HEVC decode and upright 240x320 thumbnail verified)
+  ```
+- `windows-x64` (`ID 142335576714`):
+  ```text
+  test result: ok. 231 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 33.45s
+  # tests 5 / # pass 5 / # fail 0 / # skipped 0
+  # tests 17 / # pass 17 / # fail 0 / # skipped 0
+  ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!
+  Smoke test heic_decode_verified: True
+  ```
+
+#### 2. Local `pnpm verify` on `66b5373` (macOS arm64)
+
+*(First 274 lines of individual `test ... ok` lines omitted; the Rust test-count summary line and final 160 lines are verbatim.)*
+
+```text
+$ pnpm verify
+...
+test result: ok. 234 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 5.56s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.18s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-8f486d04dd8885ce)
+...
+     Running unittests src/main.rs (src-tauri/target/debug/deps/photos_manager-0d89fc71e88de003)
+   Doc-tests photos_manager_lib
+
+✓ PASSED: cargo test
+
+======================================================
+STEP: frontend typecheck
+COMMAND: pnpm exec tsc --noEmit
+CWD: /Users/narayanwaraich/Desktop/Projects/photos-manager
+======================================================
+
+[WARN] Issue while reading "/Users/narayanwaraich/.npmrc". Operation not permitted (os error 1)
+
+✓ PASSED: frontend typecheck
+
+======================================================
+STEP: frontend lint
+COMMAND: pnpm exec eslint src/
+CWD: /Users/narayanwaraich/Desktop/Projects/photos-manager
+======================================================
+
+[WARN] Issue while reading "/Users/narayanwaraich/.npmrc". Operation not permitted (os error 1)
+
+✓ PASSED: frontend lint
+
+======================================================
+STEP: production build
+COMMAND: pnpm exec vite build
+CWD: /Users/narayanwaraich/Desktop/Projects/photos-manager
+======================================================
+
+vite v8.3.5 building client environment for production...
+transforming...
+✓ 36 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                  0.32 kB │ gzip:  0.23 kB
+dist/assets/index-Dw9RrZrB.js  314.46 kB │ gzip: 92.29 kB
+
+✓ built in 61ms
+[WARN] Issue while reading "/Users/narayanwaraich/.npmrc". Operation not permitted (os error 1)
+
+✓ PASSED: production build
+
+======================================================
+STEP: exiftool version check unit tests
+COMMAND: node --test scripts/test-exiftool-version.mjs
+CWD: /Users/narayanwaraich/Desktop/Projects/photos-manager
+======================================================
+
+✔ ci.yml and docs/native-dependencies.md must match PINNED_EXIFTOOL_VERSION and SHA-256 constants (2.089042ms)
+✔ checkExifToolVersion: exact match succeeds without failure (0.104125ms)
+✔ checkExifToolVersion: mismatch produces warning locally (shouldFail=false) (0.049375ms)
+✔ checkExifToolVersion: mismatch in CI produces error (shouldFail=true) (0.040667ms)
+✔ checkExifToolVersion: unparsable output produces failure in CI and warning locally (0.038375ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 5
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 91.988375
+
+✓ PASSED: exiftool version check unit tests
+
+======================================================
+STEP: frontend unit tests
+COMMAND: node --test src/lib/scanText.test.mjs src/lib/gridLayout.test.mjs src/lib/thumbState.test.mjs src/lib/tauri/thumbUrl.test.mjs
+CWD: /Users/narayanwaraich/Desktop/Projects/photos-manager
+======================================================
+
+✔ range_at_top (0.607875ms)
+✔ range_in_middle (0.061542ms)
+✔ range_at_end_does_not_exceed_total (0.04925ms)
+✔ zero_items (0.044208ms)
+✔ tiny_viewport (0.047041ms)
+✔ overscan_is_clamped (0.043208ms)
+✔ columns_never_below_one (0.061833ms)
+✔ format24HourTimeFromParts pads single-digit hours, minutes, and seconds (0.330125ms)
+✔ formatAutoScanResultLine formats fixed timestamp in deterministic 24-hour time (0.862167ms)
+✔ formatLocalTime24 and formatAutoScanResultLine handle null or invalid timestamps (0.063417ms)
+✔ getReachabilityLabel shows Checking... for Active+unreachable and not reachable for Offline (0.060958ms)
+✔ formatCompletedSummary includes local finish time when provided and omits when null (0.101625ms)
+✔ thumbUrl builds both macOS and Windows protocol URL shapes with optional version (0.306208ms)
+✔ failed flag is cleared when root goes from offline to available (0.62225ms)
+✔ failed flag is cleared when tile scrolls out of window and back (0.188917ms)
+✔ clearTileFailure removes failure on successful load (0.124291ms)
+✔ viewer preview failure is cleared on close, navigation, and offline-to-available (0.16ms)
+ℹ tests 17
+ℹ suites 0
+ℹ pass 17
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 141.739167
+
+✓ PASSED: frontend unit tests
+
+======================================================
+STEP: AGENTS.md length check (< 12,000 characters)
+======================================================
+
+AGENTS.md character count: 7439
+✓ PASSED: AGENTS.md character count is under 12,000
+
+======================================================
+ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!
+======================================================
+```
+
+#### 3. Local `cargo deny` & 30/30 Concurrency Loop on `66b5373`
+
+```text
+$ cargo deny --manifest-path src-tauri/Cargo.toml check
+... (duplicate lockfile warnings omitted) ...
+advisories ok, bans ok, licenses ok, sources ok
+```
+
+```text
+$ for i in $(seq 1 30); do cargo test --manifest-path src-tauri/Cargo.toml concurrent_requests_for_one_asset_generate_once --quiet || { echo "FAIL at $i"; exit 1; }; done && echo "CONCURRENCY_30_OF_30_PASS"
+... (30 iterations, 1 passed; 0 failed each) ...
+CONCURRENCY_30_OF_30_PASS
+```
+
+#### 4. `git diff --stat main..66b5373` (before Round 2 report edit)
+
+```text
+$ git diff --stat main..66b5373
+ docs/ipc.md                                        |   41 +
+ reports/REPORT-2A.md                               |  423 +++++++
+ scripts/verify.mjs                                 |   15 +-
+ ...00_create_derivatives_and_files_mtime_index.sql |   16 +
+ src-tauri/src/commands/app_info.rs                 |    4 +-
+ src-tauri/src/commands/catalog.rs                  |  814 +++++++++++++
+ src-tauri/src/commands/error.rs                    |   24 +
+ src-tauri/src/commands/mod.rs                      |    2 +
+ src-tauri/src/database/assets.rs                   |  210 +++-
+ src-tauri/src/database/derivatives.rs              |  157 +++
+ src-tauri/src/database/mod.rs                      |  143 ++-
+ src-tauri/src/database/models.rs                   |   14 +
+ src-tauri/src/database/scan.rs                     |   44 +-
+ src-tauri/src/image_pipeline/derivatives.rs        | 1197 ++++++++++++++++++++
+ src-tauri/src/image_pipeline/mod.rs                |  104 +-
+ src-tauri/src/image_pipeline/vips.rs               |  391 ++++++-
+ src-tauri/src/lib.rs                               |  121 +-
+ src-tauri/src/scanner/tests.rs                     |  278 +++++
+ src/App.tsx                                        |   55 +-
+ src/components/LibraryFolders.tsx                  |   11 +-
+ src/components/PhotoGrid.tsx                       |  748 ++++++++++++
+ src/lib/gridLayout.test.mjs                        |   86 ++
+ src/lib/gridLayout.ts                              |   66 ++
+ src/lib/scanText.test.mjs                          |   31 +
+ src/lib/scanText.ts                                |   14 +-
+ src/lib/tauri/errorCodes.ts                        |    1 +
+ src/lib/tauri/index.ts                             |   22 +
+ src/lib/tauri/schemas.ts                           |   40 +
+ src/lib/tauri/thumbUrl.test.mjs                    |   24 +
+ src/lib/tauri/thumbUrl.ts                          |   29 +
+ src/lib/thumbState.test.mjs                        |   75 ++
+ src/lib/thumbState.ts                              |  140 +++
+ 32 files changed, 5227 insertions(+), 113 deletions(-)
+```
+Round 2 code commit `66b5373` itself added 5 files, `+290 / -15` (`scripts/verify.mjs`, `src-tauri/src/image_pipeline/vips.rs`, `src/components/PhotoGrid.tsx`, `src/lib/thumbState.ts`, `src/lib/thumbState.test.mjs`). Excluding `reports/REPORT-2A.md`, total branch code/docs change is `+4,804 / -113` across 31 files.
+
+#### 5. `REVIEW_CHECKLIST.md §2` Mechanical Greps (run on `66b5373`)
+*(Note: `rg` is not installed / `operation not permitted: rg` in sandbox, so exact equivalent `grep -rnE` and `git ls-files` commands were executed.)*
+
+1. Frontend SQL / shell / FS checks:
+```text
+$ grep -rnE "execute_sql|sql\.execute|plugin-sql" src src-tauri/src || true
+```
+(empty)
+
+```text
+$ grep -rnE 'plugin-shell|shell:|"fs:|fs:allow|fs:scope' src-tauri/capabilities src-tauri/tauri.conf.json src-tauri/Cargo.toml || true
+```
+(empty)
+
+```text
+$ grep -rnE 'from "@tauri-apps/plugin-fs"|@tauri-apps/plugin-shell' src || true
+```
+(empty)
+
+2. Shell invocation of native tools:
+```text
+$ grep -rnE 'Command::new\("(sh|bash|zsh|cmd|powershell)"|\.arg\("-c"\)|shell=True' src-tauri/src || true
+```
+(empty)
+
+3. Deletion / rename / copy (`remove_file|remove_dir|fs::rename|fs::copy`):
+```text
+$ grep -rnE "remove_file|remove_dir|fs::rename|fs::copy" src-tauri/src || true
+src-tauri/src/watcher/tests.rs:724:    std::fs::remove_dir_all(&root_dir).unwrap();                   [test]
+src-tauri/src/watcher/tests.rs:1096:            let _ = std::fs::remove_dir_all(&self.0);             [test]
+src-tauri/src/library/roots.rs:954:        std::fs::remove_dir(&dir).expect("remove dir");            [test: #[cfg(test)] at line 626]
+src-tauri/src/library/roots.rs:1848:        std::fs::remove_dir_all(&sub_dir).expect("delete sub_dir"); [test: #[cfg(test)] at line 626]
+src-tauri/src/image_pipeline/derivatives.rs:524:            std::fs::copy(fixtures.join(src_name), root_path.join(dst_name)).expect("copy fixture"); [test: #[cfg(test)] at line 460]
+src-tauri/src/image_pipeline/derivatives.rs:692:        std::fs::copy(                                [test: #[cfg(test)] at line 460]
+src-tauri/src/image_pipeline/derivatives.rs:866:        std::fs::copy(                                [test: #[cfg(test)] at line 460]
+src-tauri/src/image_pipeline/vips.rs:254:                let _ = std::fs::remove_file(self.0);        [production: TempCleanup::drop removes cache temp WebP on error]
+src-tauri/src/image_pipeline/vips.rs:338:        std::fs::rename(&temp_path, output_path).map_err(|_| DerivativeGenError::IoFailed)?; [production: atomic temp-to-final WebP rename]
+src-tauri/src/smoke.rs:250:            let _ = std::fs::remove_file(&temp_svg_out);                 [production (smoke-test CLI): cleans temp file]
+src-tauri/src/smoke.rs:558:                        let _ = std::fs::remove_file(&temp_heic_out);    [production (smoke-test CLI): cleans temp file]
+src-tauri/src/commands/roots.rs:1198:        std::fs::remove_file(sub_dir.join("p2.jpg")).unwrap();   [test: #[cfg(test)] at line 471]
+src-tauri/src/commands/roots.rs:1217:        std::fs::rename(&root_dir, &aside_dir).unwrap();         [test: #[cfg(test)] at line 471]
+src-tauri/src/commands/roots.rs:1227:        std::fs::rename(&aside_dir, &root_dir).unwrap();         [test: #[cfg(test)] at line 471]
+src-tauri/src/commands/roots.rs:1237:        std::fs::rename(&root_dir, &aside_dir).unwrap();         [test: #[cfg(test)] at line 471]
+src-tauri/src/commands/roots.rs:1283:        std::fs::rename(&old_dir, &new_dir).unwrap();            [test: #[cfg(test)] at line 471]
+src-tauri/src/commands/roots.rs:1466:        std::fs::rename(&dir1, &aside_dir).unwrap();             [test: #[cfg(test)] at line 471]
+src-tauri/src/commands/roots.rs:1652:        std::fs::remove_dir_all(&dir).unwrap();                  [test: #[cfg(test)] at line 471]
+src-tauri/src/jobs/tests.rs:261:    fs::remove_dir_all(&fix.root_path).expect("delete root dir");     [test]
+src-tauri/src/jobs/tests.rs:296:    fs::remove_dir_all(&fix.root_path).expect("delete root dir");     [test]
+src-tauri/src/jobs/tests.rs:1256:    fs::remove_file(fix.root_path.join("photo1.jpg")).unwrap();      [test]
+src-tauri/src/jobs/tests.rs:1257:    fs::remove_file(fix.root_path.join("photo2.jpg")).unwrap();      [test]
+src-tauri/src/scanner/tests.rs:345:    fs::remove_file(&file_b).expect("remove b");                   [test]
+src-tauri/src/scanner/tests.rs:530:    fs::remove_file(fix.root_path.join("file_0.jpg")).expect("remove file_0"); [test]
+src-tauri/src/scanner/tests.rs:763:    fs::remove_file(fix.root_path.join("file_c.jpg")).expect("remove file_c.jpg"); [test]
+src-tauri/src/scanner/tests.rs:965:    fs::rename(&photo_a, &photo_b).expect("rename photo");         [test]
+src-tauri/src/scanner/tests.rs:1018:    fs::remove_file(&hl_link).expect("remove link");              [test]
+src-tauri/src/scanner/tests.rs:1019:    fs::remove_file(&hl_target).expect("remove target");          [test]
+src-tauri/src/scanner/tests.rs:1061:    fs::remove_file(&photo_a).expect("remove photo a");           [test]
+src-tauri/src/scanner/tests.rs:1155:    fs::rename(&old_path, &new_path).expect("rename inside same folder"); [test]
+src-tauri/src/scanner/tests.rs:1232:    fs::rename(&dir_old, &dir_new).expect("rename folder");       [test]
+src-tauri/src/scanner/tests.rs:1346:    fs::rename(&old_path, &new_path).expect("rename file");       [test]
+src-tauri/src/scanner/tests.rs:1645:    fs::remove_dir_all(&fix.root_path).expect("delete root dir"); [test]
+src-tauri/src/metadata/mod.rs:741:    let _ = std::fs::remove_dir(&lock_dir);                         [test: #[cfg(test)] at line 463]
+src-tauri/src/metadata/mod.rs:755:    let _ = std::fs::remove_file(&active_marker);                   [test: #[cfg(test)] at line 463]
+src-tauri/src/metadata/mod.rs:756:    let _ = std::fs::remove_dir(&lock_dir);                         [test: #[cfg(test)] at line 463]
+src-tauri/src/metadata/mod.rs:1098:        std::fs::copy(&src_file, &target_file).expect("copy fixture to non-ascii path"); [test: #[cfg(test)] at line 463]
+src-tauri/src/metadata/mod.rs:1125:        std::fs::copy(&src_file, &long_file).expect("copy to long path"); [test: #[cfg(test)] at line 463]
+```
+
+4. Panics / `unwrap` / `expect` in non-`*test*` files (`src-tauri/src`):
+```text
+$ grep -rnE --exclude='*test*' 'unwrap\(\)|expect\(|panic!|todo!|unimplemented!' src-tauri/src || true
+```
+Returned 790 lines across 17 files; a deterministic Python check across all `src-tauri/src/**/*.rs` files confirmed **0 hits in production code** (every hit is at or after its file's `#[cfg(test)]` module boundary):
+- `src-tauri/src/commands/app_info.rs`: 5 hits (first line `62`, `#[cfg(test)]` at `54`) — all `test`
+- `src-tauri/src/commands/catalog.rs`: 42 hits (first line `238`, `#[cfg(test)]` at `212`) — all `test`
+- `src-tauri/src/commands/error.rs`: 4 hits (first line `629`, `#[cfg(test)]` at `204`) — all `test`
+- `src-tauri/src/commands/roots.rs`: 161 hits (first line `522`, `#[cfg(test)]` at `471`) — all `test`
+- `src-tauri/src/database/mod.rs`: 158 hits (first line `175`, `#[cfg(test)]` at `164`) — all `test`
+- `src-tauri/src/filesystem/mod.rs`: 12 hits (first line `78`, `#[cfg(test)]` at `43`) — all `test`
+- `src-tauri/src/image_pipeline/derivatives.rs`: 39 hits (first line `503`, `#[cfg(test)]` at `460`) — all `test`
+- `src-tauri/src/image_pipeline/vips.rs`: 39 hits (first line `380`, `#[cfg(test)]` at `371`) — all `test`
+- `src-tauri/src/lib.rs`: 9 hits (first line `337`, `#[cfg(test)]` at `294`) — all `test`
+- `src-tauri/src/library/canonical.rs`: 20 hits (first line `121`, `#[cfg(test)]` at `95`) — all `test`
+- `src-tauri/src/library/case_probe.rs`: 14 hits (first line `318`, `#[cfg(test)]` at `187`) — all `test`
+- `src-tauri/src/library/protected.rs`: 2 hits (first line `602`, `#[cfg(test)]` at `239`) — all `test`
+- `src-tauri/src/library/roots.rs`: 200 hits (first line `655`, `#[cfg(test)]` at `626`) — all `test`
+- `src-tauri/src/library/volume.rs`: 2 hits (first line `44`, `#[cfg(test)]` at `10`) — all `test`
+- `src-tauri/src/metadata/mod.rs`: 72 hits (first line `475`, `#[cfg(test)]` at `463`) — all `test`
+- `src-tauri/src/platform/windows.rs`: 4 hits (first line `193`, `#[cfg(test)]` at `172`) — all `test`
+- `src-tauri/src/scanner/walk.rs`: 2 hits (first line `328`, `#[cfg(test)]` at `323`) — all `test`
+
+5. Secrets, binaries, float16, removed docs, and `AGENTS.md` size:
+```text
+$ git ls-files | grep -vE '^(docs/|.*\.lock$)' | xargs grep -nE 'AIza[0-9A-Za-z_-]{20,}|sk-[A-Za-z0-9]{20,}|api[_-]?key\s*[:=]' || true
+```
+(empty)
+
+```text
+$ git ls-files | grep -iE "\.(gguf|onnx|safetensors|bin|dylib|dll|so)$" || true
+```
+(empty)
+
+```text
+$ git ls-files spikes src-tauri/src | xargs grep -niE "float16|torch\.half|\.half\(\)|fp16" || true
+spikes/embeddings/eval_onnx.py:6:- Tests Q8 (quantized), Q4, and FP16 models.           [test/spike]
+spikes/embeddings/eval_onnx.py:316:            "name": "fp16_b280",                         [test/spike]
+spikes/embeddings/eval_onnx.py:317:            "model_path": models_dir / "model_fp16.onnx", [test/spike]
+spikes/embeddings/eval_onnx.py:318:            "vision_path": models_dir / "vision_encoder_fp16.onnx", [test/spike]
+spikes/embeddings/output/benchmark_summary.json:206:  "fp16_b280": {                       [test/spike]
+spikes/embeddings/output/benchmark_summary.json:207:    "name": "fp16_b280",               [test/spike]
+spikes/embeddings/run_reference.py:55:        help="Precision for reference vectors (fp32 recommended on CPU; never fp16).", [test/spike]
+spikes/embeddings/run_reference.py:77:    dtype = torch.bfloat16 if args.precision == "bf16" else torch.float32 [test/spike]
+```
+(`src-tauri/src` has 0 hits; all hits are in Phase 0B's `spikes/embeddings/` evaluation.)
+
+```text
+$ git ls-files | grep -vE '^(reports/|docs/ORCHESTRATION\.md$|docs/REVIEW_CHECKLIST\.md$)' | xargs grep -nE 'SPEC_AMENDMENTS|AI_ADDENDUM|docs/decisions|ADR-000' || true
+```
+(empty)
+
+```text
+$ wc -c AGENTS.md
+    7450 AGENTS.md
+```
+
+#### 6. Round 2 Claims Table (owner-checkable sources only; zero sandbox `steps/NNN` paths)
+
+| Claim | Source / Evidence |
+|---|---|
+| Final Round 2 code commit is `66b5373` on `task/2A` | `git log --stat --oneline main..66b5373` (pasted in Round 2 / §4) |
+| CI run `46557324037` passed `cargo deny` (1m2s), `windows-x64` (8m46s), `macos-arm64` (3m59s) | `gh run list --branch task/2A --limit 10 --json ...` & `gh run view 46557324037` |
+| `macos-arm64` CI (`142335576945`): 234 Rust ok (5 ignored), 5 ExifTool ok, 17 frontend ok, smoke `heic_decode_verified=true` | `gh run view --log --job=142335576945` (pasted above) |
+| `windows-x64` CI (`142335576714`): 231 Rust ok (5 ignored), 5 ExifTool ok, 17 frontend ok, smoke `heic_decode_verified=True` | `gh run view --log --job=142335576714` (pasted above) |
+| Local `pnpm verify` passed on `66b5373` (234 Rust, 5 ExifTool, 17 frontend, fmt, clippy, tsc, eslint, vite build, AGENTS 7439 chars) | `pnpm verify` raw output pasted above; also logged to `reports/logs/verify-2026-12-01.txt` |
+| Local `cargo deny check` passed on `66b5373` (`advisories ok, bans ok, licenses ok, sources ok`) | `cargo deny --manifest-path src-tauri/Cargo.toml check` output pasted above |
+| Laptop failure root cause is missing HEVC decoder (`libde265`) in laptop `C:\vips` | Owner's `LAPTOP FILES` (`libaom.dll`, `libheif.dll` only; `Support for this compression format has not been built in (11.6003)`) |
+| R1 HEIC probe skips cleanly without `REQUIRE_HEIC=1` when undecodable and fails hard with `REQUIRE_HEIC=1` | [vips.rs:625-691](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L625-L691) + R1 mutation outputs pasted above |
+| R2 `thumbState` clears tile/viewer failures on offline→available, scroll-out/back, viewer close/navigation; broken version fails 3/4 tests | [src/lib/thumbState.ts](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.ts), [src/lib/thumbState.test.mjs](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.test.mjs), [PhotoGrid.tsx:203-214](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/PhotoGrid.tsx#L203-L214), and R2 mutation output pasted above |
+| R3 mutations M1–M6 all fail their targeted tests on `66b5373` and were reverted | R3 M1–M6 raw failing outputs pasted above |
+| `concurrent_requests_for_one_asset_generate_once` passed 30/30 on `66b5373` (Mac) | 30-run `cargo test ... --quiet` loop output pasted above (`CONCURRENCY_30_OF_30_PASS`) |
+| 100k-asset keyset `EXPLAIN QUERY PLAN` uses `idx_files_mtime` with no `TEMP B-TREE` | [catalog.rs](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/commands/catalog.rs) (`list_assets_scale_100k_uses_index_and_pages_correctly` passed in `pnpm verify`) + Round 1 §5.1 output |
+| Zero production `unwrap`/`expect`/`panic!`; only cache-dir temp cleanup / atomic rename in `image_pipeline/vips.rs` | `REVIEW_CHECKLIST.md §2` greps pasted above + [vips.rs:254](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L254), [vips.rs:338](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L338) |
+| Owner's laptop `pnpm verify` on `66b5373` and interactive `pnpm tauri dev` checks (1)–(5) are not yet run | Pending owner run next session (per R1.5 and REVIEW-2A-31 §4) |
+
+---
+
+### R5. Behaviour Under Load (from source, not run)
+
+From reading `src-tauri/src/image_pipeline/derivatives.rs` and `src-tauri/src/image_pipeline/vips.rs`:
+
+1. **Effective concurrency is 1 for libvips decode/encode:** Although `DerivativeService` uses `GENERATION_CONCURRENCY_LIMIT = 2` (`Semaphore::new(2)` at [derivatives.rs:19, 171](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L19)), `VipsImageProcessor::generate_derivative_atomic` acquires the process-wide `VIPS_OP_MUTEX` around header open (`VipsImage::new_from_file`), `check_pixel_limit`, `ops::thumbnail_with_opts`, and `ops::webpsave_with_opts` ([vips.rs:270-316](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L270-L316)). Only one thread can decode or encode inside libvips at a time; a second permit holder can only probe/open the original file, create the temp file, or run `sync_all`/`rename`, and otherwise blocks on `VIPS_OP_MUTEX`.
+2. **Where the 30 s clock starts:** In `run_generation_task` ([derivatives.rs:369-385](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L369-L385)), `semaphore.acquire_owned().await` happens **before** `tokio::time::timeout(generation_timeout, blocking_handle)`. Therefore:
+   - Waiting in the semaphore queue for a permit is **outside** the 30 s timeout (unbounded wait behind earlier generations).
+   - Once a permit is acquired, waiting for `VIPS_OP_MUTEX` inside `spawn_blocking` is **inside** the 30 s timeout.
+3. **What a waiting tile sees:**
+   - Multiple requests for the **same** `(asset_id, kind)` join the `in_flight` `watch` channel ([derivatives.rs:275-282](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L275-L282)) and receive the same result.
+   - Requests for **different** assets wait unboundedly for a semaphore permit. Because `run_generation_task` is launched in a detached `tokio::spawn` ([derivatives.rs:294](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L294)), if the WebView aborts a tile request (e.g., scrolled away), the caller's `rx.wait_for(...)` future drops cleanly without cancelling the detached task — meaning already-queued tasks still wait on the semaphore and run to completion.
+   - If the 30 s timeout fires after a permit is acquired, the protocol returns `503 Service Unavailable` (empty body) without marking `assets.status = 'error'`, and `_held_permit` remains held inside `spawn_blocking` until the blocking libvips call returns ([derivatives.rs:380-390](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L380-L390)). If that blocking call later finishes, it renames the `.webp` onto disk, but `run_generation_task` already returned `Err(ServiceUnavailable)` and never writes the `derivatives` row, so the next request sees no DB row and regenerates.
+
+---
+
+### R6. Derivative Error Status-Code Table & First Red Windows Run Analysis
+
+| Error kind | HTTP answer | Asset marked `error`? | What the grid shows | Retried when |
+|---|---|---|---|---|
+| `OriginalUnreadable` | `404` (empty body) | No | If `!available`: `"Not available while the folder is offline"`; if `available`: `"Cannot be displayed"` | Offline→available transition, or tile scrolled out & back, or viewer reopened/navigated |
+| `IoFailed` | `404` (empty body) | No | If `!available`: `"Not available while the folder is offline"`; if `available`: `"Cannot be displayed"` | Tile scrolled out & back, or viewer reopened/navigated, or offline→available |
+| `DecodeFailed` | `404` (empty body) | **Yes** (`assets.status = 'error'`) | `"Cannot be displayed"` (also `hasError: true` in `list_assets`) | Never decoded again until a scan detects a file fingerprint change ([scan.rs:273](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/scan.rs#L273)) |
+| `TooManyPixels` (> 200 MP) | `404` (empty body) | No | `"Cannot be displayed"` (while `available`) | Tile scrolled out & back, or viewer reopened/navigated |
+| Timeout (> 30 s) | `503` (empty body) | No | If `available`: `"Cannot be displayed"` (on `<img>` `onError`) | Tile scrolled out & back, or viewer reopened/navigated, or offline→available |
+
+**Why `IoFailed` answers `404` and not `503`:**
+`ProtocolError` ([derivatives.rs:24-27](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L24-L27)) has only `NotFound` (`404`) and `ServiceUnavailable` (`503`). In `run_generation_task` ([derivatives.rs:402-406](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L402-L406)), `OriginalUnreadable`, `TooManyPixels`, and `IoFailed` were grouped into `Err(ProtocolError::NotFound)` (`404`) to distinguish "do not mark `assets.status = 'error'`" from `DecodeFailed` while keeping `503` for concurrency/timeout. As a result, a cache-directory write/sync failure (`IoFailed`) returns `404` instead of `503`, hiding the I/O error behind `"Not Found"`.
+
+**Which of the 9 Windows failures in run `46347011694` (`a3e8724`) were hidden by this mapping:**
+All 9 failures in `gh run view 46347011694 --log-failed` (`windows-x64`) shared a single root cause: `std::fs::File::open(&temp_path).sync_all()` failing with Windows `ERROR_ACCESS_DENIED` (`FlushFileBuffers` requires write access), which `generate_derivative_atomic` returned as `DerivativeGenError::IoFailed`:
+- **2 failures saw `IoFailed` directly** (because `vips::tests` call `generate_derivative_atomic` directly):
+  1. `image_pipeline::vips::tests::thumbnail_of_orientation_6_jpeg_and_heic_is_upright` (`jpeg orientation 6: IoFailed`)
+  2. `image_pipeline::vips::tests::thumbnail_size_never_exceeds_requested_edge` (`generate: IoFailed`)
+- **7 failures were `IoFailed` masked as `NotFound` / `404`** by the `run_generation_task` mapping:
+  1. `image_pipeline::derivatives::tests::cached_thumbnail_is_served_when_root_is_offline` (`generate while active: NotFound`)
+  2. `image_pipeline::derivatives::tests::concurrent_requests_for_one_asset_generate_once` (`thumb ok: NotFound`)
+  3. `image_pipeline::derivatives::tests::aborted_requester_does_not_cancel_generation` (`second requester succeeds: NotFound`)
+  4. `image_pipeline::derivatives::tests::corrupt_file_marks_asset_error_and_later_requests_do_not_decode_again` (`repaired file succeeds after scan: NotFound`)
+  5. `image_pipeline::derivatives::tests::derivative_is_regenerated_when_fingerprint_changes` (`first gen: NotFound`)
+  6. `image_pipeline::derivatives::tests::derivative_is_regenerated_when_processor_version_changes` (`v1: NotFound`)
+  7. `image_pipeline::derivatives::tests::protocol_success_headers_and_body_are_exact` (`assertion left == right failed: left: 404 / right: 200`)
+
+---
+
+### R7. Design Note for Decision D46: Missing-Codec Decode Failures (No Code Implemented)
+
+#### What happens today when HEVC cannot be decoded
+Evidence from the owner's Windows laptop (`LAPTOP FILES`):
+- `vips-8.18.6` has `HEIC/AVIF load/save with libheif: true` and `libaom.dll` + `libheif.dll`, without `libde265.dll`.
+- Decoding `image_orientation_6.heic` prints `heif: Error while loading plugin: Support for this compression format has not been built in (11.6003)` and fails.
+- In `VipsImageProcessor::generate_derivative_atomic` ([vips.rs:290-296](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L290-L296)), any `ops::thumbnail_with_opts` error collapses to `DerivativeGenError::DecodeFailed`.
+- In `run_generation_task` ([derivatives.rs:396-401](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L396-L401)), `DecodeFailed` sets `assets.status = 'error'` in SQLite.
+- On every subsequent request, `DerivativeService::get_or_generate` ([derivatives.rs:237-239](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L237-L239)) returns `404` immediately without calling libvips, `list_assets` returns `hasError: true`, and `PhotoGrid` displays `"Cannot be displayed"`.
+- `database/scan.rs` (`process_file_entry`, [scan.rs:273](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/scan.rs#L273)) only resets `assets.status` from `'error'` back to `'present'` when the file's size, modified time, or file identity changes.
+- Consequently, if a user opens a HEIC folder on a machine without an HEVC decoder (e.g. stock Windows libvips) and later installs the HEVC-enabled libvips build, **all previously viewed HEIC photos remain permanently stuck in `'error'`** until the photos themselves are modified or the root is removed and re-added.
+
+#### Options for D46
+1. **Option 1 — Do not mark `error` on missing codec (classify `UnsupportedCodec` separately):**
+   - Inspect `read_vips_error` inside `vips.rs` (keeping raw libvips strings out of logs/DTOs) for missing-plugin / unsupported-compression errors, or probe codec capability per format at startup; return a new `DerivativeGenError::UnsupportedCodec` that answers `404` (or `501`/`415` mapped to `"Unsupported format on this system"` in UI) **without** setting `assets.status = 'error'`.
+   - *Pros:* Prevents poisoning the catalogue when a codec is absent; upgrading libvips immediately fixes tiles without touching SQLite.
+   - *Cons:* Relies on matching libvips/libheif error strings (fragile across libheif versions) and retries every scroll-back while the codec is still missing unless cached in memory for the current process.
+2. **Option 2 — Track a `decoder_capabilities` signature / `PROCESSOR_VERSION` in `app_settings` and reset `'error'` rows on startup:**
+   - At startup, compute a lightweight capability string (e.g. `PROCESSOR_VERSION` + `vips_version` + `heif_can_decode` probe result) and compare against `app_settings`. When it changes (new app version or newly installed HEVC DLLs), reset `UPDATE assets SET status = 'present' WHERE status = 'error'`.
+   - *Pros:* Zero fragile error-string parsing; fixes already-poisoned catalogues automatically when the user upgrades libvips; still avoids retrying corrupt files within the same build.
+   - *Cons:* Briefly retries genuinely corrupt files once after an app/codec upgrade (acceptable, one decode attempt per error asset per upgrade).
+3. **Option 3 — Tie persisted `error` status to `(source_fingerprint, processor_version, capability_signature)`:**
+   - Record the fingerprint and capability signature that produced `'error'` (e.g. columns on `assets` or a `derivative_errors` table); ignore the `'error'` state whenever the current fingerprint or capability signature differs.
+   - *Pros:* Cleanest data model; no bulk startup `UPDATE` needed; handles both file edits and decoder upgrades uniformly.
+   - *Cons:* Requires a future migration (new columns or table).
+
+**Recommendation for D46:** **Option 2** (optionally combined with **Option 1** in 2B): storing a startup `decoder_signature` in `app_settings` and resetting `assets.status = 'error'` → `'present'` whenever `PROCESSOR_VERSION` or decoder capability changes requires no schema migration, repairs catalogues already marked `'error'` on the owner's laptop, and preserves the "do not repeatedly decode corrupt files" invariant within a given build. **No code has been implemented for D46.**
+
+---
+
+### R8. Round 2 Questions, Deviations & Scope Check
+
+- **Questions asked to the owner in Round 2:** None (0 questions asked; Round 1 Q1 and Q2 remain quoted verbatim in §1.3).
+- **Scope:** No new crate, npm package, migration, or Tauri capability was added. Only `src-tauri/src/image_pipeline/vips.rs`, `src/lib/thumbState.ts`, `src/lib/thumbState.test.mjs`, `src/components/PhotoGrid.tsx`, `scripts/verify.mjs`, and `reports/REPORT-2A.md` were touched in Round 2.
+- **What remains:** Owner's Windows laptop `pnpm verify` on `66b5373` (to confirm R1 green on the laptop) and the owner's interactive `pnpm tauri dev` manual checks (1)–(5).
