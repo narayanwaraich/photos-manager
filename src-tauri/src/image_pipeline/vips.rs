@@ -620,6 +620,28 @@ mod tests {
         assert_eq!(entries.len(), 1, "only the final file should remain");
     }
 
+    /// Probes whether this libvips build can actually decode the HEIC fixture
+    /// (some builds register `heifload` for AVIF without an HEVC decoder).
+    fn can_decode_heic_fixture(processor: &VipsImageProcessor, fixture_path: &Path) -> bool {
+        if !processor.is_loader_supported("heifload") {
+            return false;
+        }
+        let Ok(probe_dir) = tempdir() else {
+            return false;
+        };
+        let probe_out = probe_dir.path().join("probe_heic.webp");
+        processor
+            .generate_derivative_atomic(
+                fixture_path,
+                &probe_out,
+                ThumbnailGenOptions {
+                    max_edge: 64,
+                    quality: 80,
+                },
+            )
+            .is_ok()
+    }
+
     #[test]
     fn thumbnail_of_orientation_6_jpeg_and_heic_is_upright() {
         let processor = VipsImageProcessor::new().expect("VipsImageProcessor::new failed");
@@ -640,16 +662,21 @@ mod tests {
             .expect("jpeg orientation 6");
         assert_eq!((jpg_res.width, jpg_res.height), (240, 320));
 
-        let heif_supported = processor.is_loader_supported("heifload");
+        let heic_fixture = fixtures.join("image_orientation_6.heic");
         let require_heic = std::env::var("REQUIRE_HEIC").as_deref() == Ok("1");
+        let can_decode_heic = can_decode_heic_fixture(&processor, &heic_fixture);
         if require_heic {
-            assert!(heif_supported, "REQUIRE_HEIC=1 but heifload not supported");
+            assert!(
+                can_decode_heic,
+                "REQUIRE_HEIC=1 but this libvips cannot decode {}",
+                heic_fixture.display()
+            );
         }
-        if heif_supported {
+        if can_decode_heic {
             let heic_out = temp_dir.path().join("heic_rot6.webp");
             let heic_res = processor
                 .generate_derivative_atomic(
-                    &fixtures.join("image_orientation_6.heic"),
+                    &heic_fixture,
                     &heic_out,
                     ThumbnailGenOptions {
                         max_edge: 320,
@@ -658,6 +685,8 @@ mod tests {
                 )
                 .expect("heic orientation 6");
             assert_eq!((heic_res.width, heic_res.height), (240, 320));
+        } else {
+            println!("SKIPPED HEIC half: this libvips cannot decode the fixture");
         }
     }
 
@@ -750,8 +779,8 @@ mod tests {
             ("PNG", "image_plain.png"),
         ] {
             let input = fixtures.join(file);
-            if file.ends_with(".heic") && !processor.is_loader_supported("heifload") {
-                println!("{name}: skipped (heifload unavailable)");
+            if file.ends_with(".heic") && !can_decode_heic_fixture(&processor, &input) {
+                println!("{name}: skipped (this libvips cannot decode the fixture)");
                 continue;
             }
             // Warmup

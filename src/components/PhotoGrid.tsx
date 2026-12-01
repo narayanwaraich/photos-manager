@@ -11,6 +11,16 @@ import {
   type RootSummary,
 } from "../lib/tauri";
 import { columnsFor, computeVisibleRange } from "../lib/gridLayout";
+import {
+  clearTileFailure,
+  isTileFailed,
+  reconcileTileFailures,
+  reconcileViewerPreviewFailure,
+  recordTileFailure,
+  recordViewerPreviewFailure,
+  type FailedThumbMap,
+  type ViewerPreviewFailure,
+} from "../lib/thumbState";
 
 const FOCUS_STYLES = `
 .pg-tile-btn {
@@ -82,13 +92,14 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
   const [viewportHeight, setViewportHeight] = useState<number>(480);
 
   const [loadedThumbs, setLoadedThumbs] = useState<Record<string, true>>({});
-  const [failedThumbs, setFailedThumbs] = useState<Record<string, true>>({});
+  const [failedThumbs, setFailedThumbs] = useState<FailedThumbMap>({});
 
   // Viewer state
   const [viewerIndex, setViewerIndex] = useState<number | null>(null);
   const [viewerDetail, setViewerDetail] = useState<AssetDetail | null>(null);
   const [viewerDetailError, setViewerDetailError] = useState<string | null>(null);
-  const [viewerPreviewFailed, setViewerPreviewFailed] = useState<boolean>(false);
+  const [viewerPreviewFailure, setViewerPreviewFailure] =
+    useState<ViewerPreviewFailure | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -197,6 +208,18 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
     [scrollTop, viewportHeight, columns, items.length],
   );
 
+  // Clear tile failure flags when items leave the visible window or recover from offline
+  useEffect(() => {
+    setFailedThumbs((prev) =>
+      reconcileTileFailures(
+        prev,
+        items,
+        visibleRange.firstIndex,
+        visibleRange.lastIndex,
+      ),
+    );
+  }, [items, visibleRange.firstIndex, visibleRange.lastIndex]);
+
   // Trigger next keyset page when nearing the end of currently loaded items
   useEffect(() => {
     if (nextCursor === null || loadingInitial || loadingMore || listError) return;
@@ -247,16 +270,21 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
       ? items[viewerIndex]
       : null;
 
+  const viewerPreviewFailed =
+    activeViewerItem !== null &&
+    reconcileViewerPreviewFailure(viewerPreviewFailure, activeViewerItem) !== null;
+
   // Fetch `get_asset` details when active viewer item changes
   useEffect(() => {
+    setViewerPreviewFailure((prev) =>
+      reconcileViewerPreviewFailure(prev, activeViewerItem),
+    );
     if (!activeViewerItem) {
       setViewerDetail(null);
       setViewerDetailError(null);
-      setViewerPreviewFailed(false);
       return;
     }
     lastViewedAssetIdRef.current = activeViewerItem.assetId;
-    setViewerPreviewFailed(false);
     setViewerDetail(null);
     setViewerDetailError(null);
 
@@ -462,7 +490,7 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
                     const itemIndex = rowStart + offset;
                     const thumbKey = `${item.assetId}:${item.version}`;
                     const isLoaded = Boolean(loadedThumbs[thumbKey]);
-                    const isFailed = Boolean(failedThumbs[thumbKey]);
+                    const isFailed = isTileFailed(failedThumbs, item);
                     const showOfflineUncached = !item.available && isFailed;
                     const showDecodeError = item.hasError || (item.available && isFailed);
                     const shouldRenderImg = !item.hasError && !isFailed;
@@ -501,11 +529,10 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
                               setLoadedThumbs((prev) =>
                                 prev[thumbKey] ? prev : { ...prev, [thumbKey]: true },
                               );
+                              setFailedThumbs((prev) => clearTileFailure(prev, item));
                             }}
                             onError={() => {
-                              setFailedThumbs((prev) =>
-                                prev[thumbKey] ? prev : { ...prev, [thumbKey]: true },
-                              );
+                              setFailedThumbs((prev) => recordTileFailure(prev, item));
                             }}
                             style={{
                               width: "100%",
@@ -700,7 +727,10 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
                   alt={activeViewerItem.name}
                   decoding="async"
                   draggable={false}
-                  onError={() => setViewerPreviewFailed(true)}
+                  onLoad={() => setViewerPreviewFailure(null)}
+                  onError={() =>
+                    setViewerPreviewFailure(recordViewerPreviewFailure(activeViewerItem))
+                  }
                   style={{
                     maxWidth: "100%",
                     maxHeight: "100%",
