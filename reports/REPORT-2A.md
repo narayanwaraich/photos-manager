@@ -1,14 +1,20 @@
 # REPORT-2A: Lock probe, thumbnails on demand, the asset protocol, the first grid and viewer
 
+**Branch:** `task/2A` · **Date:** 2026-12-02 (Round 1: 2026-11-30; Round 2: 2026-12-01; Round 3: 2026-12-02)  
+**Final code commit (Round 3):** `f3515be` (preceded by `4f1e59e`; Round 2 was `66b5373`; Round 1 was `a10b52e`; Round 3 report commit follows `f3515be`)  
+**Last green CI run:** [`46824015512`](https://github.com/narayanwaraich/photos-manager/actions/runs/46824015512) on `f3515be` (all 3 jobs passed: `cargo deny` 43s, `macos-arm64` 6m1s, `windows-x64` 8m55s)  
+**Effort (owner-reported):** high  
+**OS tested & attribution:**
+- **Agent (macOS arm64):** ran local `pnpm verify` (240 Rust + 5 ExifTool + 20 frontend tests) on `f3515be`, `cargo deny check bans licenses sources` on `f3515be` (full advisory check ran in CI), `REQUIRE_HEIC=1` upright HEIC test on `f3515be`, R9a probe failure-then-pass on `thumbState.ts`, mutations M1/M3/M6/M7/M8/M9 on `f3515be`, 30/30 `queued_generation_with_no_waiter_is_dropped` loop on `f3515be`, and `REVIEW_CHECKLIST.md §2` greps on `f3515be`.
+- **GitHub Actions CI (`46824015512` on `f3515be`):** ran `cargo deny` (43s), `macos-arm64` (`pnpm verify` with 240 Rust / 5 ExifTool / 20 frontend + unsigned `.app` packaging + clean-env `--smoke-test` with `REQUIRE_HEIC=1`), and `windows-x64` (`pnpm verify` with 237 Rust / 5 ExifTool / 20 frontend + `.exe` installer packaging + clean-env `--smoke-test` with `REQUIRE_HEIC=1` and pinned HEVC libvips).
+- **Owner's Windows laptop (`10.0.26300.10075`):** the Part 0 locked-file probe (`83f4bfe`), the Round 1 & Round 2 laptop diagnostics/runs (`verify-2A-round2.txt`, `loop-concurrency-2A.txt`, `vips-facts-2A.txt`, `heic-test-2A.txt`), the Round 3 laptop `pnpm verify` (including `REQUIRE_HEIC=1` once pinned libvips is installed) + 30/30 `queued_generation_with_no_waiter_is_dropped` loop, and the interactive `pnpm tauri dev` manual checks (1)–(5) on Mac & Windows are the **owner's**, not the agent's.
+- **Not tested:** interactive `pnpm tauri dev` UI walkthroughs (1)–(5) on macOS or Windows after Round 3; Round 3 `pnpm verify` and 30/30 `queued_generation_with_no_waiter_is_dropped` loop on the owner's Windows laptop; 12–24 MP real-photo thumbnail benchmarks.
+
+<!-- Round 2 header (kept intact for reference):
 **Branch:** `task/2A` · **Date:** 2026-12-01 (Round 1: 2026-11-30; Round 2: 2026-12-01)  
 **Final code commit (Round 2):** `66b5373` (Round 1 code commit was `a10b52e`; Round 2 report commit follows `66b5373`)  
 **Last green CI run:** [`46557324037`](https://github.com/narayanwaraich/photos-manager/actions/runs/46557324037) on `66b5373` (all 3 jobs passed: `cargo deny`, `macos-arm64`, `windows-x64`)  
-**Effort (owner-reported):** high  
-**OS tested & attribution:**
-- **Agent (macOS arm64):** ran local `pnpm verify`, `cargo deny check`, R1–R3 mutation proofs on `66b5373`, 30/30 `concurrent_requests_for_one_asset_generate_once` loop on `66b5373`, `640×480` fixture speed measurements (Round 1), 100k-asset `EXPLAIN QUERY PLAN` scale test, and `REVIEW_CHECKLIST.md §2` greps.
-- **GitHub Actions CI (`46557324037` on `66b5373`):** ran `cargo deny`, `macos-arm64` (`pnpm verify` + unsigned `.app` packaging + clean-env `--smoke-test` with `REQUIRE_HEIC=1`), and `windows-x64` (`pnpm verify` + `.exe` installer packaging + clean-env `--smoke-test` with `REQUIRE_HEIC=1` and pinned HEVC libvips).
-- **Owner's Windows laptop (`10.0.26300.10075`):** the Part 0 locked-file probe (`83f4bfe`), the Round 1 `verify-2A.txt` / `LAPTOP FILES` diagnostics, the Round 2 laptop `pnpm verify` re-run on `66b5373`, and the interactive `pnpm tauri dev` manual checks (1)–(5) are the **owner's**, not the agent's.
-- **Not tested:** interactive `pnpm tauri dev` UI walkthroughs (1)–(5) on macOS or Windows; 12–24 MP real-photo thumbnail benchmarks on macOS or Windows laptop; Round 2 `pnpm verify` on the owner's Windows laptop (pending owner run on `66b5373` per R1.5).
+-->
 
 <!-- Round 1 header (kept intact for reference):
 **Branch:** `task/2A` · **Date:** 2026-11-30  
@@ -1246,3 +1252,544 @@ Evidence from the owner's Windows laptop (`LAPTOP FILES`):
 - **Questions asked to the owner in Round 2:** None (0 questions asked; Round 1 Q1 and Q2 remain quoted verbatim in §1.3).
 - **Scope:** No new crate, npm package, migration, or Tauri capability was added. Only `src-tauri/src/image_pipeline/vips.rs`, `src/lib/thumbState.ts`, `src/lib/thumbState.test.mjs`, `src/components/PhotoGrid.tsx`, `scripts/verify.mjs`, and `reports/REPORT-2A.md` were touched in Round 2.
 - **What remains:** Owner's Windows laptop `pnpm verify` on `66b5373` (to confirm R1 green on the laptop) and the owner's interactive `pnpm tauri dev` manual checks (1)–(5).
+
+---
+
+## Round 3 (fixes R9 to R13, final code commit `f3515be`)
+
+Decisions **D46** and **D47** as written in `reports/REVIEW-2A-32.md` are accepted and implemented below.
+
+### R9. Live Folder Availability Sync & Pure Failure-Retry Logic
+
+#### 1. Root availability wiring & DTO addition
+- **Backend DTO (`rootId`):** Added `root_id: String` to `AssetListItemRecord` ([database/assets.rs:27](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/assets.rs#L27)), projected `f.root_id AS root_id` in all four `list_assets_query_sql` queries ([database/assets.rs:60-118](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/assets.rs#L60-L118)), added `root_id: String` (`rootId` in camelCase JSON) to `AssetListItemDto` ([commands/catalog.rs:55](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/commands/catalog.rs#L55)), added `rootId: z.string()` to `AssetListItemSchema` ([schemas.ts:170](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/tauri/schemas.ts#L170)), and updated `wire_format_catalog_dtos_match_camel_case_json` and `list_assets_includes_offline_root_assets_and_flags_them` ([commands/catalog.rs:475-489, 767-791](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/commands/catalog.rs#L767-L791)). No path is exposed in any DTO.
+- **5-second poll & "Check again" propagation without re-fetching or losing scroll position:**
+  - `LibraryFolders` ([LibraryFolders.tsx:58-100](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/LibraryFolders.tsx#L58-L100)) accepts `onRootsUpdated` and calls it inside `fetchRoots` whenever `listRoots()` succeeds (covering the 5 s / 2 s visibility-aware poll, "Check again", "Refresh", and root actions).
+  - `App.tsx` ([App.tsx:18, 91-101](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/App.tsx#L91-L101)) holds `liveRoots` and passes it to `PhotoGrid`.
+  - `PhotoGrid` ([PhotoGrid.tsx:190-197](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/PhotoGrid.tsx#L190-L197)) derives `availabilityByRoot = buildRootAvailabilityMap(effectiveRoots)` and `reconciledItems = applyRootAvailability(items, availabilityByRoot)`. When nothing changed, `applyRootAvailability` returns the exact `items` array reference; when a root's status changes, only matching `item.rootId` entries update `item.available`, preserving loaded items and `scrollTop` without triggering a scan or `listAssets` reset.
+- **Pure failure-reconciliation fix (`src/lib/thumbState.ts`):**
+  - `reconcileTileFailures` ([thumbState.ts:101-139](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.ts#L101-L139)) now updates any failure entry recorded right before a poll noticed offline (`entry.availableAtFailure && !current.available`) to `{ availableAtFailure: false }`, so when `current.available` later becomes `true`, the failure clears and the tile retries. `reconcileViewerPreviewFailure` ([thumbState.ts:174-193](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.ts#L174-L193)) applies the same rule for the viewer preview.
+
+#### 2. Tile visual states in `PhotoGrid.tsx` (`PhotoGrid.tsx:557-642`)
+- **Loading:** Neutral slate 160×160 px tile (`#e2e8f0`, `1px solid #cbd5e1`, `6px` radius) containing `<img style={{ opacity: 0 }}>` while decoding/fetching.
+- **Loaded:** 160×160 px tile displaying `<img style={{ opacity: 1, objectFit: "cover" }}>` (cached tiles remain visible even when their folder later goes offline).
+- **Offline uncached (`!item.available && isFailed`):** Warm amber-tinted tile (`#fff7ed`) showing `"Not available while the folder is offline"` (`#7c2d12`, `0.8rem`, `fontWeight: 600`), never `"deleted"` or `"missing"`.
+- **Error (`item.hasError || (item.available && isFailed)`):** Soft red-tinted tile (`#fef2f2`) showing `"Cannot be displayed"` (`#991b1b`, `0.82rem`, `fontWeight: 600`).
+- **Failed-then-retried:** When `reconcileTileFailures` / `isTileFailed` clears a failure entry (on folder recovery `false -> true` or scroll-out and back), `isFailed` becomes `false`, removing the amber/red label and re-mounting `<img src={thumbUrl(...)}>` in the loading state (`opacity: 0`) until `onLoad` transitions it to loaded (`opacity: 1`).
+
+#### 3. R9a Probe Failing on Pre-Fix `thumbState.ts`, Then All 7 Tests Passing
+Before editing `src/lib/thumbState.ts`, running the probe test added to `src/lib/thumbState.test.mjs`:
+
+```text
+$ node --test src/lib/thumbState.test.mjs
+✔ failed flag is cleared when root goes from offline to available (0.769ms)
+✔ failed flag is cleared when tile scrolls out of window and back (0.074166ms)
+✔ clearTileFailure removes failure on successful load (0.057375ms)
+✔ viewer preview failure is cleared on close, navigation, and offline-to-available (0.065084ms)
+✖ R9a probe: failure recorded just before poll notices offline clears when folder returns (0.377292ms)
+ℹ tests 5
+ℹ suites 0
+ℹ pass 4
+ℹ fail 1
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 120.154416
+
+✖ failing tests:
+
+test at src/lib/thumbState.test.mjs:77:1
+✖ R9a probe: failure recorded just before poll notices offline clears when folder returns (0.377292ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  true !== false
+  
+      at TestContext.<anonymous> (file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.test.mjs:89:10)
+```
+
+After updating `src/lib/thumbState.ts` and adding R9b and R9c tests in `src/lib/thumbState.test.mjs`:
+
+```text
+$ node --test src/lib/thumbState.test.mjs
+✔ failed flag is cleared when root goes from offline to available (0.833625ms)
+✔ failed flag is cleared when tile scrolls out of window and back (0.081917ms)
+✔ clearTileFailure removes failure on successful load (0.057583ms)
+✔ viewer preview failure is cleared on close, navigation, and offline-to-available (0.072292ms)
+✔ R9a probe: failure recorded just before poll notices offline clears when folder returns (0.054167ms)
+✔ R9b root availability logic updates only affected root items without dropping list reference (0.073041ms)
+✔ R9c failures in a folder that stays available are not cleared by another folder recovery (0.071125ms)
+ℹ tests 7
+ℹ suites 0
+ℹ pass 7
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 144.499542
+```
+
+---
+
+### R10. Viewer Focus Restoration, Scroll-Into-View & Visible Focus Ring
+
+- **Why it failed before (from source, not run):**
+  1. **Cause (i) (`inert` timing & off-screen unmounted tiles):** `PhotoGrid.tsx` previously called `onViewerOpenChange(false)` (`App.tsx` `setViewerOpen(false)`) and `requestAnimationFrame(() => btn.focus())` inside the same `useEffect([viewerIndex])` before `App` had committed `inert={false}` on `<main>`. In addition, if the user navigated via `ArrowLeft` / `ArrowRight` (or Previous/Next buttons) to a tile outside the windowed `renderedRows`, `tileButtonRefs.current.get(targetId)` was missing, falling back to `scrollContainerRef`.
+  2. **Cause (ii) (`:focus-visible` after pointer click):** `.pg-tile-btn` styled only `:focus-visible`, so closing the dialog via clicking the `Close (Esc)` button (a pointer event) caused the subsequent programmatic `btn.focus()` to match `:focus` without `:focus-visible` in WebKit/Chromium, drawing no visible outline.
+- **Round 3 fix ([PhotoGrid.tsx:45-51, 267-335, 586-596](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/PhotoGrid.tsx#L267-L335)):**
+  - Closing the viewer sets `pendingFocusAssetId` to `lastViewedAssetIdRef.current` and notifies `App` (`onViewerOpenChange(false)`).
+  - A dedicated `useEffect` waits until `viewerOpen === false` and `!el.closest("[inert]")`, finds the target tile's index in `reconciledItems`, adjusts `scrollContainerRef.current.scrollTop` and `scrollTop` if that row is outside the viewport so the windowed grid mounts the `<button>`, and once mounted sets `restoredFocusAssetId` and calls `btn.focus({ preventScroll: true })`.
+  - `.pg-tile-btn:focus-visible, .pg-tile-btn.pg-restored-focus:focus` draws `outline: 3px solid #1d4ed8; outline-offset: 2px; z-index: 1`, cleared `onBlur`.
+  - Interactive confirmation on both macOS and Windows laptop remains the owner's manual check (3).
+
+---
+
+### R11. Environmental Decode Protections & Startup Decoder Signature (D46)
+
+- **R11(a) Re-check before `assets.status = 'error'`:**
+  - In `run_generation_task` ([derivatives.rs:453-478](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L453-L478)), when `generate_derivative_atomic` returns `DerivativeGenError::DecodeFailed`, `run_generation_task` re-checks off the Tokio executor (`spawn_blocking`) that `orig_path` can still be opened and re-queries `get_asset_for_derivative` to confirm `root_status == Active` and `file_status` is neither `Inaccessible` nor `Missing`. If either fails, it does not call `mark_asset_error` (treated as `OriginalUnreadable`).
+  - `VipsImageProcessor::generate_derivative_atomic` ([vips.rs:274-323](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L274-L323)) also re-checks `File::open(input_path)` on libvips errors before returning `DecodeFailed`.
+  - Tested by `decode_failure_with_vanishing_original_does_not_mark_error` ([derivatives.rs:1485-1507](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L1485-L1507)).
+- **R11(b) Startup HEIC probe & `decoder_signature` reset in `app_settings`:**
+  - Added `DECODER_SIGNATURE_SETTING_KEY` (`"decoder_signature"`) and `reconcile_decoder_signature_and_reset_errors` ([database/mod.rs:82-131](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/mod.rs#L82-L131)): compares the probe signature (`v<PROCESSOR_VERSION>:heic=<0|1>`) inside a single transaction; if missing or different, runs `UPDATE assets SET status = 'present', updated_at_ms = ? WHERE status = 'error'` once and stores the new signature.
+  - `find_bundled_heic_fixture` ([derivatives.rs:524-609](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L524-L609)) resolves `image_orientation_6.heic` from packaged resources first, then dev/test `resources/fixtures/` and `tests/fixtures/generated/`.
+  - `probe_heic_decoder` ([derivatives.rs:614-654](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L614-L654)) decodes off the Tokio executor into a unique temp file in `cache_dir` (removed immediately). Missing fixture or non-decode errors (`OriginalUnreadable`, `IoFailed`, `TooManyPixels`) return `HeicProbeOutcome::Unknown`, which never resets `error` rows and never overwrites `app_settings`.
+  - `lib.rs` ([lib.rs:236-254](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/lib.rs#L236-L254)) spawns `startup_reconcile_decoder_signature` in a detached `tauri::async_runtime::spawn` task so it runs off the UI thread and does not delay `show_main_window`.
+  - Tested by `error_rows_reset_when_decoder_signature_changes`, `error_rows_kept_when_signature_unchanged`, `missing_signature_resets_once`, and `unknown_probe_result_changes_nothing` ([derivatives.rs:1530-1755](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L1530-L1755)).
+
+---
+
+### R12. Drop Queued Generations Without a Waiter (D47)
+
+- **Implementation ([derivatives.rs:151-161, 282-430](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L389-L430)):**
+  - `in_flight` now stores `watch::Sender` (`InFlightSender`), so live callers hold the only `watch::Receiver`s (`tx.subscribe()`).
+  - `run_generation_task` uses `tokio::select! { biased; _ = tx.closed() => ..., acquired = Arc::clone(&semaphore).acquire_owned() => ... }` while waiting for a permit, and re-checks `tx.receiver_count() == 0` under the `in_flight` mutex right after acquiring the permit (before `spawn_blocking`). If no waiter remains, it removes the entry only when `same_channel` matches and returns without touching disk or libvips.
+  - Once `spawn_blocking` starts, generation runs to completion and caches the result (`aborted_requester_does_not_cancel_generation` stays green and unchanged). `Arc<Semaphore>` type and FIFO permit ordering are unchanged; production delta for R12 is ~55 lines.
+- **30/30 loop of `queued_generation_with_no_waiter_is_dropped` on `f3515be` (Mac arm64):**
+  - Total raw output lines: **301**; `test result: ok. 1 passed` count: **30**; summary line: `QUEUED_DROP_30_OF_30_PASS`.
+  - First 5 lines:
+    ```text
+
+    running 1 test
+    .
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.15s
+    
+    ```
+  - Last 5 lines:
+    ```text
+    running 0 tests
+
+    test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+    QUEUED_DROP_30_OF_30_PASS
+    ```
+  - *(Windows laptop 30/30 run is pending the owner's run.)*
+
+---
+
+### R13. Round 3 Mutation Proofs (M1, M3, M6, M7, M8, M9 on Final Commit `f3515be`)
+
+Every mutation was run directly against `f3515be` and reverted cleanly before the next (`git status --short` empty afterwards):
+
+1. **M1 — Remove fingerprint equality check in `DerivativeService::get_or_generate` ([derivatives.rs:260](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L260)):**
+   *(Raw WebP byte array `[82, 73, 70, 70, ...]` spans 12,769 bytes in total; trimmed middle bytes of the identical `left` / `right` WebP byte dump.)*
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml derivative_is_regenerated_when_fingerprint_changes -- --nocapture
+   thread 'image_pipeline::derivatives::tests::derivative_is_regenerated_when_fingerprint_changes' (6905959) panicked at src/image_pipeline/derivatives.rs:958:9:
+   assertion `left != right` failed
+     left: [82, 73, 70, 70, 74, 5, 0, 0, 87, 69, 66, 80, ... (1,372 WebP bytes, identical to right)]
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::derivative_is_regenerated_when_fingerprint_changes ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::derivative_is_regenerated_when_fingerprint_changes
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.17s
+   ```
+   Reverted; `derivative_is_regenerated_when_fingerprint_changes` passed again in `pnpm verify`.
+
+2. **M3 — Call `mark_asset_error` when `root_status != RootStatus::Active` ([derivatives.rs:272](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L272)):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml offline_root_returns_404_and_does_not_mark_error -- --nocapture
+   thread 'image_pipeline::derivatives::tests::offline_root_returns_404_and_does_not_mark_error' (6907130) panicked at src/image_pipeline/derivatives.rs:1163:9:
+   assertion `left == right` failed: offline root must never mark asset error
+     left: "error"
+    right: "present"
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::offline_root_returns_404_and_does_not_mark_error ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::offline_root_returns_404_and_does_not_mark_error
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.13s
+   ```
+   Reverted; `offline_root_returns_404_and_does_not_mark_error` passed again in `pnpm verify`.
+
+3. **M6 — Disable `in_flight` map reuse so concurrent callers spawn duplicate work ([derivatives.rs:288](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L288)):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml concurrent_requests_for_one_asset_generate_once -- --nocapture
+   thread 'image_pipeline::derivatives::tests::concurrent_requests_for_one_asset_generate_once' (6908341) panicked at src/image_pipeline/derivatives.rs:1032:9:
+   assertion `left == right` failed: 8 concurrent requests for the same asset+kind must generate only once
+     left: 8
+    right: 1
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::concurrent_requests_for_one_asset_generate_once ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::concurrent_requests_for_one_asset_generate_once
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.28s
+   ```
+   Reverted; `concurrent_requests_for_one_asset_generate_once` passed again in `pnpm verify`.
+
+4. **M7 (R11a) — Remove original/root re-check before `mark_asset_error` in `run_generation_task` ([derivatives.rs:453](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L453)):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml decode_failure_with_vanishing_original_does_not_mark_error -- --nocapture
+   thread 'image_pipeline::derivatives::tests::decode_failure_with_vanishing_original_does_not_mark_error' (6921553) panicked at src/image_pipeline/derivatives.rs:1503:9:
+   assertion `left == right` failed: vanishing original must be treated as OriginalUnreadable, not error
+     left: "error"
+    right: "present"
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::decode_failure_with_vanishing_original_does_not_mark_error ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::decode_failure_with_vanishing_original_does_not_mark_error
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.01s
+   ```
+   Reverted; `decode_failure_with_vanishing_original_does_not_mark_error` passed again in `pnpm verify`.
+
+5. **M8 (R11b) — Skip `UPDATE assets SET status = 'present' ...` in `reconcile_decoder_signature_and_reset_errors` ([database/mod.rs:112](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/mod.rs#L112)):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml error_rows_reset_when_decoder_signature_changes -- --nocapture
+   thread 'image_pipeline::derivatives::tests::error_rows_reset_when_decoder_signature_changes' (6922398) panicked at src/image_pipeline/derivatives.rs:1573:9:
+   assertion `left == right` failed
+     left: 2
+    right: 0
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::error_rows_reset_when_decoder_signature_changes ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::error_rows_reset_when_decoder_signature_changes
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.01s
+   ```
+   Reverted; `error_rows_reset_when_decoder_signature_changes` passed again in `pnpm verify`.
+
+6. **M9 (R12) — Remove `tx.closed()` select and post-permit `tx.receiver_count() == 0` check ([derivatives.rs:389-424](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L389-L424)):**
+   ```text
+   $ cargo test --manifest-path src-tauri/Cargo.toml queued_generation_with_no_waiter_is_dropped -- --nocapture
+   thread 'image_pipeline::derivatives::tests::queued_generation_with_no_waiter_is_dropped' (6923360) panicked at src/image_pipeline/derivatives.rs:1894:9:
+   assertion `left == right` failed: aborted queued generations must be dropped without touching disk or libvips
+     left: ["b1.png", "b2.png", "q1.png", "q2.png", "q3.png", "stay.png"]
+    right: ["b1.png", "b2.png", "stay.png"]
+   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+   test image_pipeline::derivatives::tests::queued_generation_with_no_waiter_is_dropped ... FAILED
+
+   failures:
+
+   failures:
+       image_pipeline::derivatives::tests::queued_generation_with_no_waiter_is_dropped
+
+   test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.13s
+   ```
+   Reverted cleanly via `git checkout -- src-tauri/src/image_pipeline/derivatives.rs src-tauri/src/database/mod.rs`.
+
+---
+
+### R13. Round 3 Verification, CI Runs, Diff & Mechanical Greps
+
+#### 1. GitHub Actions CI Runs (`gh run list --branch task/2A --limit 6`)
+
+```text
+$ gh run list --branch task/2A --limit 6 --json databaseId,status,conclusion,headSha,displayTitle,event,createdAt
+[
+  {
+    "conclusion": "success",
+    "createdAt": "2026-12-02T06:21:36Z",
+    "databaseId": 46824015512,
+    "displayTitle": "fix(2A): fall back to repo generated fixtures in find_bundled_heic_fi…",
+    "event": "push",
+    "headSha": "f3515be93b88ab748c56156fee611326d7355024",
+    "status": "completed"
+  },
+  {
+    "conclusion": "failure",
+    "createdAt": "2026-12-02T06:15:32Z",
+    "databaseId": 46823243672,
+    "displayTitle": "fix(2A): round 3 grid availability sync, viewer focus, D46 error rese…",
+    "event": "push",
+    "headSha": "4f1e59efde092c45492b617eb2646f79fce60b0f",
+    "status": "completed"
+  },
+  {
+    "conclusion": "success",
+    "createdAt": "2026-12-01T01:57:01Z",
+    "databaseId": 46557324037,
+    "displayTitle": "fix(2A): probe HEIC decoding in test and retry failed grid/viewer thu…",
+    "event": "push",
+    "headSha": "66b5373edce93c579407d62fb639742a1a32624d",
+    "status": "completed"
+  },
+  {
+    "conclusion": "success",
+    "createdAt": "2026-11-30T03:33:46Z",
+    "databaseId": 46347842140,
+    "displayTitle": "fix(2A): open temp file with write access for Windows sync_all and ba…",
+    "event": "push",
+    "headSha": "a10b52e8cc07084b7b66a4b6864bd46716446c9f",
+    "status": "completed"
+  },
+  {
+    "conclusion": "cancelled",
+    "createdAt": "2026-11-30T03:31:14Z",
+    "databaseId": 46347582756,
+    "displayTitle": "feat(2A): Theme B windowed photo grid, viewer dialog, and frontend tests",
+    "event": "push",
+    "headSha": "04562e56adfd8e6cf3e3eae67c4dbf0042c01c7b",
+    "status": "completed"
+  },
+  {
+    "conclusion": "failure",
+    "createdAt": "2026-11-30T03:25:46Z",
+    "databaseId": 46347011694,
+    "displayTitle": "feat(2A): Theme A on-demand derivatives, asset-thumb protocol, and ca…",
+    "event": "push",
+    "headSha": "a3e8724d07261fe7f361bb0521675c6bce201ae2",
+    "status": "completed"
+  }
+]
+```
+
+*(Note on `46823243672`: CI runs `pnpm verify` before `Stage bundled resources`, so `src-tauri/resources/fixtures/` did not exist yet during `cargo test`; fixed in `f3515be` by falling back to `tests/fixtures/generated/` in `find_bundled_heic_fixture`.)*
+
+Exact CI job test counts from run `46824015512` on `f3515be`:
+- `Security & License check (cargo deny)` (`ID 143264483291`): passed in 43s.
+- `macos-arm64` (`ID 143264483108`, 6m1s):
+  ```text
+  test result: ok. 240 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 16.47s
+  ℹ tests 20
+  ℹ pass 20
+  ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!
+  ✓ Verified macOS smoke output: heic_decode_verified == true (HEVC decode and upright 240x320 thumbnail verified)
+  ```
+- `windows-x64` (`ID 143264482780`, 8m55s):
+  ```text
+  test result: ok. 237 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 98.59s
+  # tests 20
+  # pass 20
+  ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!
+  Smoke test heic_decode_verified: True
+  ```
+
+#### 2. Local Post-Mutation `pnpm verify`, `REQUIRE_HEIC=1`, and `cargo deny` on `f3515be` (Mac arm64)
+
+- `pnpm verify` log (`reports/logs/verify-2026-12-02.txt`): **447** total lines; Rust `240 passed; 0 failed; 5 ignored`, ExifTool `5 passed`, frontend `20 passed`, `AGENTS.md` `7439` chars.
+- First 5 lines of `reports/logs/verify-2026-12-02.txt`:
+  ```text
+  Photos Manager — pnpm verify verification run
+  Date: 2026-12-02T06:34:49.055Z
+  Log output file: /Users/narayanwaraich/Desktop/Projects/photos-manager/reports/logs/verify-2026-12-02.txt
+
+  ======================================================
+  ```
+- Last 5 lines of `reports/logs/verify-2026-12-02.txt`:
+  ```text
+  ✓ PASSED: AGENTS.md character count is under 12,000
+
+  ======================================================
+  ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!
+  ======================================================
+  ```
+- Summary lines from `reports/logs/verify-2026-12-02.txt`:
+  ```text
+  279:test result: ok. 240 passed; 0 failed; 5 ignored; 0 measured; 0 filtered out; finished in 5.17s
+  284:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  289:test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+  ```
+- `REQUIRE_HEIC=1` test on `f3515be`:
+  ```text
+  $ REQUIRE_HEIC=1 cargo test --manifest-path src-tauri/Cargo.toml thumbnail_of_orientation_6_jpeg_and_heic_is_upright -- --nocapture
+  test image_pipeline::vips::tests::thumbnail_of_orientation_6_jpeg_and_heic_is_upright ... ok
+  test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 244 filtered out; finished in 0.07s
+  ```
+- `cargo deny`: locally inside the read-only sandbox `cargo deny check` failed to lock `~/.cargo/advisory-dbs/db.lock`, while `cargo deny --manifest-path src-tauri/Cargo.toml check bans licenses sources` passed (`bans ok, licenses ok, sources ok`), and full `cargo deny` passed in CI (`46824015512` job `143264483291`).
+
+#### 3. Round 3 Commit Stats & Full Branch Diff (`main..f3515be`)
+
+```text
+$ git show --stat 4f1e59e
+commit 4f1e59efde092c45492b617eb2646f79fce60b0f
+Author: Narayan Waraich <1070242+narayanwaraich@users.noreply.github.com>
+Date:   Wed Dec 2 11:44:52 2026 +0530
+
+    fix(2A): round 3 grid availability sync, viewer focus, D46 error resets, and queued drop
+
+ src-tauri/src/commands/catalog.rs           |   7 +
+ src-tauri/src/database/assets.rs            |  10 +-
+ src-tauri/src/database/mod.rs               |  52 ++
+ src-tauri/src/image_pipeline/derivatives.rs | 762 +++++++++++++++++++++++++++-
+ src-tauri/src/image_pipeline/vips.rs        |   9 +
+ src-tauri/src/lib.rs                        |  18 +
+ src/App.tsx                                 |  10 +-
+ src/components/LibraryFolders.tsx           |   9 +-
+ src/components/PhotoGrid.tsx                | 173 +++++--
+ src/lib/tauri/schemas.ts                    |   1 +
+ src/lib/thumbState.test.mjs                 |  78 +++
+ src/lib/thumbState.ts                       |  62 ++-
+ 12 files changed, 1110 insertions(+), 81 deletions(-)
+
+$ git show --stat f3515be
+commit f3515be93b88ab748c56156fee611326d7355024
+Author: Narayan Waraich <1070242+narayanwaraich@users.noreply.github.com>
+Date:   Wed Dec 2 11:51:31 2026 +0530
+
+    fix(2A): fall back to repo generated fixtures in find_bundled_heic_fixture
+
+ src-tauri/src/image_pipeline/derivatives.rs | 43 +++++++++++++++++++++++------
+ 1 file changed, 35 insertions(+), 8 deletions(-)
+```
+
+```text
+$ git diff --stat main..f3515be
+ docs/ipc.md                                        |   41 +
+ reports/REPORT-2A.md                               | 1248 +++++++++++++
+ scripts/verify.mjs                                 |   15 +-
+ ...00_create_derivatives_and_files_mtime_index.sql |   16 +
+ src-tauri/src/commands/app_info.rs                 |    4 +-
+ src-tauri/src/commands/catalog.rs                  |  821 +++++++++
+ src-tauri/src/commands/error.rs                    |   24 +
+ src-tauri/src/commands/mod.rs                      |    2 +
+ src-tauri/src/database/assets.rs                   |  212 ++-
+ src-tauri/src/database/derivatives.rs              |  157 ++
+ src-tauri/src/database/mod.rs                      |  195 +-
+ src-tauri/src/database/models.rs                   |   14 +
+ src-tauri/src/database/scan.rs                     |   44 +-
+ src-tauri/src/image_pipeline/derivatives.rs        | 1936 ++++++++++++++++++++
+ src-tauri/src/image_pipeline/mod.rs                |  104 +-
+ src-tauri/src/image_pipeline/vips.rs               |  400 +++-
+ src-tauri/src/lib.rs                               |  139 +-
+ src-tauri/src/scanner/tests.rs                     |  278 +++
+ src/App.tsx                                        |   63 +-
+ src/components/LibraryFolders.tsx                  |   18 +-
+ src/components/PhotoGrid.tsx                       |  833 +++++++++
+ src/lib/gridLayout.test.mjs                        |   86 +
+ src/lib/gridLayout.ts                              |   66 +
+ src/lib/scanText.test.mjs                          |   31 +
+ src/lib/scanText.ts                                |   14 +-
+ src/lib/tauri/errorCodes.ts                        |    1 +
+ src/lib/tauri/index.ts                             |   22 +
+ src/lib/tauri/schemas.ts                           |   41 +
+ src/lib/tauri/thumbUrl.test.mjs                    |   24 +
+ src/lib/tauri/thumbUrl.ts                          |   29 +
+ src/lib/thumbState.test.mjs                        |  153 ++
+ src/lib/thumbState.ts                              |  194 ++
+ 32 files changed, 7110 insertions(+), 115 deletions(-)
+```
+
+#### 4. Mechanical Greps on Final Code (`f3515be`)
+
+1. Empty-output boundary checks:
+```text
+$ grep -rnE "execute_sql|sql\.execute|plugin-sql" src src-tauri/src || true
+$ grep -rnE 'plugin-shell|shell:|"fs:|fs:allow|fs:scope' src-tauri/capabilities src-tauri/tauri.conf.json src-tauri/Cargo.toml || true
+$ grep -rnE 'from "@tauri-apps/plugin-fs"|@tauri-apps/plugin-shell' src || true
+$ grep -rnE 'Command::new\("(sh|bash|zsh|cmd|powershell)"|\.arg\("-c"\)|shell=True' src-tauri/src || true
+$ grep -rnE "plugin-fs|plugin-shell|asset:|convertFileSrc" src src-tauri/capabilities src-tauri/tauri.conf.json || true
+```
+(All 5 returned 0 lines.)
+
+2. `@tauri-apps/api`:
+```text
+$ grep -rn "@tauri-apps/api" src || true
+src/lib/tauri/index.ts:1:import { Channel, invoke } from "@tauri-apps/api/core";
+```
+
+3. `remove_file|remove_dir|fs::rename|fs::copy` in `src-tauri/src`:
+   - Total lines: **40** (`derivatives.rs:639` is the new production cache-probe cleanup `let _ = std::fs::remove_file(&probe_out);` inside `app_cache_dir`; `derivatives.rs:1460` is inside `#[cfg(test)]`; all other 38 lines match Round 2).
+   - First 5 lines:
+     ```text
+     src-tauri/src/watcher/tests.rs:724:    std::fs::remove_dir_all(&root_dir).unwrap();
+     src-tauri/src/watcher/tests.rs:1096:            let _ = std::fs::remove_dir_all(&self.0);
+     src-tauri/src/library/roots.rs:954:        std::fs::remove_dir(&dir).expect("remove dir");
+     src-tauri/src/library/roots.rs:1848:        std::fs::remove_dir_all(&sub_dir).expect("delete sub_dir");
+     src-tauri/src/image_pipeline/derivatives.rs:639:        let _ = std::fs::remove_file(&probe_out);
+     ```
+   - Last 5 lines:
+     ```text
+     src-tauri/src/metadata/mod.rs:741:    let _ = std::fs::remove_dir(&lock_dir);
+     src-tauri/src/metadata/mod.rs:755:    let _ = std::fs::remove_file(&active_marker);
+     src-tauri/src/metadata/mod.rs:756:    let _ = std::fs::remove_dir(&lock_dir);
+     src-tauri/src/metadata/mod.rs:1098:        std::fs::copy(&src_file, &target_file).expect("copy fixture to non-ascii path");
+     src-tauri/src/metadata/mod.rs:1125:        std::fs::copy(&src_file, &long_file).expect("copy to long path");
+     ```
+
+4. `unwrap()|expect()|panic!|todo!|unimplemented!` in `src-tauri/src`:
+   - Total lines from `grep -rnE --exclude='*test*' 'unwrap\(\)|expect\(|panic!|todo!|unimplemented!' src-tauri/src`: **821**.
+   - First 5 lines:
+     ```text
+     src-tauri/src/database/mod.rs:227:        let temp_dir = tempdir().expect("Failed to create temp directory");
+     src-tauri/src/database/mod.rs:232:            .expect("Failed to initialize database pool");
+     src-tauri/src/database/mod.rs:238:            .expect("Failed to fetch journal_mode");
+     src-tauri/src/database/mod.rs:245:            .expect("Failed to fetch foreign_keys");
+     src-tauri/src/database/mod.rs:252:            .expect("Failed to fetch busy_timeout");
+     ```
+   - Last 5 lines:
+     ```text
+     src-tauri/src/metadata/mod.rs:1112:        let adapter = ExifToolAdapter::new().expect("ExifTool must be available");
+     src-tauri/src/metadata/mod.rs:1117:        let temp_dir = tempdir().expect("tempdir");
+     src-tauri/src/metadata/mod.rs:1123:        std::fs::create_dir_all(&deep_dir).expect("create deep dirs");
+     src-tauri/src/metadata/mod.rs:1125:        std::fs::copy(&src_file, &long_file).expect("copy to long path");
+     src-tauri/src/metadata/mod.rs:1138:            .expect("Metadata extraction for long path (>260 chars) should succeed");
+     ```
+   - Summary line from per-file `#[cfg(test)]` boundary check: `TOTAL_PROD_HITS: 0` (all 821 hits are inside `#[cfg(test)]` blocks, including `derivatives.rs` 75 test hits, `vips.rs` 39, `catalog.rs` 42, `database/mod.rs` 158, `lib.rs` 9).
+
+5. `rel_path|root_path|path_native|path_display|relPath|rootPath|pathNative|pathDisplay` in catalog/frontend (`16` lines total):
+   - First 5 lines:
+     ```text
+     src-tauri/src/commands/catalog.rs:231:               id, label, path_display, path_native, status,
+     src-tauri/src/commands/catalog.rs:244:               id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+     src-tauri/src/commands/catalog.rs:269:               id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+     src-tauri/src/commands/catalog.rs:364:                   id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+     src-tauri/src/commands/catalog.rs:511:            "relPath",
+     ```
+   - Last 5 lines:
+     ```text
+     src-tauri/src/commands/catalog.rs:530:            "pathDisplay",
+     src-tauri/src/commands/catalog.rs:559:                   id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+     src/lib/tauri/schemas.ts:58:  pathDisplay: z.string(),
+     src/lib/tauri/schemas.ts:98:  relPath: z.string(),
+     src/lib/tauri/errorCodes.ts:27:  "root_path_invalid",
+     ```
+   - Summary: `catalog.rs` hits are SQLite test inserts and negative JSON-absence assertions (`#[cfg(test)]` starts at line 214); `PhotoGrid.tsx` has 0 hits; `schemas.ts:58, 98` belong to `RootSummarySchema` / `ScanWarningSchema`.
+
+#### 5. Round 3 Questions, Scope Check & Claims Table
+
+- **Questions asked to the owner in Round 3:** None (0 questions asked; Round 1 Q1 and Q2 remain quoted verbatim in §1.3).
+- **Scope check:** Round 3 touched only the allowed files (`src-tauri/src/commands/catalog.rs`, `src-tauri/src/database/assets.rs`, `src-tauri/src/database/mod.rs`, `src-tauri/src/image_pipeline/derivatives.rs`, `src-tauri/src/image_pipeline/vips.rs`, `src-tauri/src/lib.rs`, `src/App.tsx`, `src/components/LibraryFolders.tsx`, `src/components/PhotoGrid.tsx`, `src/lib/tauri/schemas.ts`, `src/lib/thumbState.ts`, `src/lib/thumbState.test.mjs`, and `reports/REPORT-2A.md`). No new crate, npm package, migration, or Tauri capability was added; `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`, `tauri.conf.json`, `capabilities/`, `ci.yml`, `deny.toml`, `AGENTS.md`, and `IMPLEMENTATION_SPEC.md` are untouched.
+
+| Claim | Source / Evidence |
+|---|---|
+| Final Round 3 code commit is `f3515be` (preceded by `4f1e59e`) on `task/2A` | `git show --stat 4f1e59e` & `git show --stat f3515be` |
+| CI run `46824015512` passed `cargo deny` (43s), `macos-arm64` (6m1s: 240 Rust, 20 frontend, smoke `heic_decode_verified == true`), `windows-x64` (8m55s: 237 Rust, 20 frontend, smoke `heic_decode_verified: True`) | `gh run list --branch task/2A --limit 6` & `gh run view --log --job=143264483108` / `143264482780` |
+| Local `pnpm verify` passed on `f3515be` (240 Rust, 5 ExifTool, 20 frontend, fmt, clippy, tsc, eslint, vite build, AGENTS 7439 chars) | `reports/logs/verify-2026-12-02.txt:279, 441-446` |
+| `cargo deny check bans licenses sources` passed locally (`bans ok, licenses ok, sources ok`) and full `cargo deny` passed in CI | `cargo deny --manifest-path src-tauri/Cargo.toml check bans licenses sources` + CI job `143264483291` |
+| `AssetListItemDto` / `AssetListItemSchema` includes `rootId` with no paths exposed | [catalog.rs:53-61, 767-791](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/commands/catalog.rs#L53-L61), [assets.rs:25-35](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/assets.rs#L25-L35), [schemas.ts:168-177](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/tauri/schemas.ts#L168-L177) |
+| R9a probe test failed on pre-fix `thumbState.ts` (`true !== false`), then all 7 `thumbState.test.mjs` tests pass (R9a, R9b, R9c) | `node --test src/lib/thumbState.test.mjs` outputs pasted in R9 §3; [thumbState.ts:17-193](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/lib/thumbState.ts#L17-L193) |
+| Live root polling updates `PhotoGrid` availability without scan or resetting `scrollTop` | [LibraryFolders.tsx:58-100](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/LibraryFolders.tsx#L58-L100), [App.tsx:18, 91-101](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/App.tsx#L91-L101), [PhotoGrid.tsx:190-197](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/PhotoGrid.tsx#L190-L197) |
+| Viewer focus restoration waits for `viewerOpen === false` and `!closest("[inert]")`, scrolls off-screen row into view, and applies `.pg-restored-focus:focus` | [PhotoGrid.tsx:45-51, 267-335, 586-596](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src/components/PhotoGrid.tsx#L267-L335) (from source; interactive check is owner's) |
+| Vanishing original / non-Active root re-check prevents false `error` marking | [derivatives.rs:453-478, 1485-1507](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L453-L478), [vips.rs:274-323](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/vips.rs#L274-L323) |
+| Startup HEIC probe & `decoder_signature` resets `error` rows once on change/missing and ignores `Unknown` | [database/mod.rs:82-131](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/mod.rs#L82-L131), [derivatives.rs:524-680, 1530-1755](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L524-L680), [lib.rs:236-254](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/lib.rs#L236-L254) |
+| Waiterless queued generations drop before disk/libvips while running generations finish; 30/30 loop passes on Mac | [derivatives.rs:389-430, 1817-1903](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L389-L430) + 30/30 loop (`QUEUED_DROP_30_OF_30_PASS`) |
+| Mutations M1, M3, M6, M7, M8, M9 each fail their targeted test on `f3515be` and were reverted cleanly | Raw failing `cargo test` outputs pasted in R13; `git status --short` empty |
+| Zero production `unwrap`/`expect`/`panic!` across `src-tauri/src`; boundary & path greps clean | Mechanical greps above (`TOTAL_PROD_HITS: 0`) |
+| Owner's Windows laptop Round 3 `pnpm verify` (with `REQUIRE_HEIC=1`), 30/30 `queued_generation_with_no_waiter_is_dropped`, and manual checks (1)–(5) on Mac & Windows are not run by agent | Pending owner runs |
