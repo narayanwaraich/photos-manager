@@ -275,6 +275,9 @@ impl ImageProcessor for VipsImageProcessor {
                 Ok(img) => img,
                 Err(_) => {
                     let _ = read_vips_error("header_read_failed");
+                    if std::fs::File::open(input_path).is_err() {
+                        return Err(DerivativeGenError::OriginalUnreadable);
+                    }
                     return Err(DerivativeGenError::DecodeFailed);
                 }
             };
@@ -291,6 +294,9 @@ impl ImageProcessor for VipsImageProcessor {
                 Ok(img) => img,
                 Err(_) => {
                     let _ = read_vips_error("thumbnail_failed");
+                    if std::fs::File::open(input_path).is_err() {
+                        return Err(DerivativeGenError::OriginalUnreadable);
+                    }
                     return Err(DerivativeGenError::DecodeFailed);
                 }
             };
@@ -309,6 +315,9 @@ impl ImageProcessor for VipsImageProcessor {
 
             if ops::webpsave_with_opts(&thumb, temp_str, &webp_opts).is_err() {
                 let _ = read_vips_error("webpsave_failed");
+                if std::fs::File::open(input_path).is_err() {
+                    return Err(DerivativeGenError::OriginalUnreadable);
+                }
                 return Err(DerivativeGenError::DecodeFailed);
             }
 

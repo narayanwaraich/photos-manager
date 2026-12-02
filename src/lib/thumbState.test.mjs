@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  applyRootAvailability,
+  buildRootAvailabilityMap,
   clearTileFailure,
   isTileFailed,
   reconcileTileFailures,
@@ -72,4 +74,80 @@ test("viewer preview failure is cleared on close, navigation, and offline-to-ava
 
   // (3) Navigating to another asset clears failure so navigating back tries again
   assert.equal(reconcileViewerPreviewFailure(failedA, itemB), null);
+});
+
+test("R9a probe: failure recorded just before poll notices offline clears when folder returns", () => {
+  const before = { assetId: "x", rootId: "r1", version: 1, available: true };
+  const offline = { ...before, available: false };
+  const back = { ...before, available: true };
+
+  let failed = recordTileFailure({}, before);
+  assert.equal(isTileFailed(failed, before), true);
+
+  failed = reconcileTileFailures(failed, [offline], 0, 0);
+  assert.equal(isTileFailed(failed, offline), true);
+
+  failed = reconcileTileFailures(failed, [back], 0, 0);
+  assert.equal(isTileFailed(failed, back), false);
+});
+
+test("R9b root availability logic updates only affected root items without dropping list reference", () => {
+  const initialItems = [
+    { assetId: "a1", rootId: "r1", version: 1, available: true },
+    { assetId: "a2", rootId: "r2", version: 1, available: true },
+  ];
+
+  // Unchanged availability returns exact same array reference
+  const allActive = buildRootAvailabilityMap([
+    { id: "r1", status: "Active" },
+    { id: "r2", status: "Active" },
+  ]);
+  assert.equal(applyRootAvailability(initialItems, allActive), initialItems);
+
+  // r1 goes offline -> only r1 items become available: false
+  const r1OfflineMap = buildRootAvailabilityMap([
+    { id: "r1", status: "Offline" },
+    { id: "r2", status: "Active" },
+  ]);
+  const afterUnplug = applyRootAvailability(initialItems, r1OfflineMap);
+  assert.equal(afterUnplug[0].available, false);
+  assert.equal(afterUnplug[1].available, true);
+
+  // r1 returns -> r1 items become available: true again
+  const afterReplug = applyRootAvailability(afterUnplug, allActive);
+  assert.equal(afterReplug[0].available, true);
+  assert.equal(afterReplug[1].available, true);
+});
+
+test("R9c failures in a folder that stays available are not cleared by another folder recovery", () => {
+  const itemR1 = { assetId: "a1", rootId: "r1", version: 1, available: true };
+  const itemR2 = { assetId: "a2", rootId: "r2", version: 1, available: true };
+
+  // Both tiles fail while their roots look available (r2 stays Active the whole time)
+  let failed = recordTileFailure({}, itemR1);
+  failed = recordTileFailure(failed, itemR2);
+
+  // Poll sees r1 is Offline while r2 stays Active
+  let items = applyRootAvailability(
+    [itemR1, itemR2],
+    buildRootAvailabilityMap([
+      { id: "r1", status: "Offline" },
+      { id: "r2", status: "Active" },
+    ]),
+  );
+  failed = reconcileTileFailures(failed, items, 0, 1);
+  assert.equal(isTileFailed(failed, items[0]), true);
+  assert.equal(isTileFailed(failed, items[1]), true);
+
+  // Poll sees r1 came back Active; r1 failure clears, r2 failure stays
+  items = applyRootAvailability(
+    items,
+    buildRootAvailabilityMap([
+      { id: "r1", status: "Active" },
+      { id: "r2", status: "Active" },
+    ]),
+  );
+  failed = reconcileTileFailures(failed, items, 0, 1);
+  assert.equal(isTileFailed(failed, items[0]), false);
+  assert.equal(isTileFailed(failed, items[1]), true);
 });

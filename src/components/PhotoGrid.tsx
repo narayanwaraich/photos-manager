@@ -12,6 +12,8 @@ import {
 } from "../lib/tauri";
 import { columnsFor, computeVisibleRange } from "../lib/gridLayout";
 import {
+  applyRootAvailability,
+  buildRootAvailabilityMap,
   clearTileFailure,
   isTileFailed,
   reconcileTileFailures,
@@ -41,10 +43,12 @@ const FOCUS_STYLES = `
   font: inherit;
 }
 .pg-tile-btn:focus-visible,
+.pg-tile-btn.pg-restored-focus:focus,
 .pg-btn:focus-visible,
 .pg-select:focus-visible {
   outline: 3px solid #1d4ed8;
   outline-offset: 2px;
+  z-index: 1;
 }
 .pg-viewer-btn:focus-visible {
   outline: 3px solid #93c5fd;
@@ -60,6 +64,8 @@ const PAGE_SIZE = 200;
 
 interface PhotoGridProps {
   refreshSignal?: number;
+  liveRoots?: RootSummary[] | null;
+  viewerOpen?: boolean;
   onViewerOpenChange?: (open: boolean) => void;
 }
 
@@ -75,7 +81,12 @@ function formatModifiedDate(ms: number): string {
   return date.toLocaleString();
 }
 
-export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridProps) {
+export function PhotoGrid({
+  refreshSignal = 0,
+  liveRoots = null,
+  viewerOpen = false,
+  onViewerOpenChange,
+}: PhotoGridProps) {
   const platform = useMemo(() => detectThumbPlatform(), []);
 
   const [roots, setRoots] = useState<RootSummary[]>([]);
@@ -100,6 +111,8 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
   const [viewerDetailError, setViewerDetailError] = useState<string | null>(null);
   const [viewerPreviewFailure, setViewerPreviewFailure] =
     useState<ViewerPreviewFailure | null>(null);
+  const [pendingFocusAssetId, setPendingFocusAssetId] = useState<string | null>(null);
+  const [restoredFocusAssetId, setRestoredFocusAssetId] = useState<string | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -164,12 +177,24 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
   }, [loadingInitial, loadingMore, nextCursor, selectedRootId]);
 
   useEffect(() => {
-    void fetchRootsList();
-  }, [fetchRootsList, refreshSignal]);
+    if (liveRoots === null) {
+      void fetchRootsList();
+    }
+  }, [fetchRootsList, refreshSignal, liveRoots]);
 
   useEffect(() => {
     void loadFirstPage(selectedRootId);
   }, [loadFirstPage, selectedRootId, refreshSignal]);
+
+  const effectiveRoots = liveRoots ?? roots;
+  const availabilityByRoot = useMemo(
+    () => buildRootAvailabilityMap(effectiveRoots),
+    [effectiveRoots],
+  );
+  const reconciledItems = useMemo(
+    () => applyRootAvailability(items, availabilityByRoot),
+    [items, availabilityByRoot],
+  );
 
   // Measure scroll container width/height for manual windowing
   useEffect(() => {
@@ -188,7 +213,7 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
       return () => observer.disconnect();
     }
     return undefined;
-  }, [items.length, listError, loadingInitial]);
+  }, [reconciledItems.length, listError, loadingInitial]);
 
   const columns = useMemo(
     () => columnsFor(containerWidth, TILE_SIZE, GRID_GAP),
@@ -202,10 +227,10 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
         viewportHeight,
         rowHeight: ROW_HEIGHT,
         columns,
-        total: items.length,
+        total: reconciledItems.length,
         overscanRows: OVERSCAN_ROWS,
       }),
-    [scrollTop, viewportHeight, columns, items.length],
+    [scrollTop, viewportHeight, columns, reconciledItems.length],
   );
 
   // Clear tile failure flags when items leave the visible window or recover from offline
@@ -213,23 +238,23 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
     setFailedThumbs((prev) =>
       reconcileTileFailures(
         prev,
-        items,
+        reconciledItems,
         visibleRange.firstIndex,
         visibleRange.lastIndex,
       ),
     );
-  }, [items, visibleRange.firstIndex, visibleRange.lastIndex]);
+  }, [reconciledItems, visibleRange.firstIndex, visibleRange.lastIndex]);
 
   // Trigger next keyset page when nearing the end of currently loaded items
   useEffect(() => {
     if (nextCursor === null || loadingInitial || loadingMore || listError) return;
     const threshold = Math.max(columns * 4, 40);
-    if (visibleRange.lastIndex >= items.length - threshold) {
+    if (visibleRange.lastIndex >= reconciledItems.length - threshold) {
       void loadNextPage();
     }
   }, [
     visibleRange.lastIndex,
-    items.length,
+    reconciledItems.length,
     columns,
     nextCursor,
     loadingInitial,
@@ -244,52 +269,103 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
     onViewerOpenChange?.(isOpen);
 
     if (isOpen && !wasViewerOpenRef.current) {
+      setPendingFocusAssetId(null);
+      setRestoredFocusAssetId(null);
       // Focus close button inside dialog on initial open
       requestAnimationFrame(() => {
         closeButtonRef.current?.focus();
       });
     } else if (!isOpen && wasViewerOpenRef.current) {
-      // Return focus to the tile button after `inert` clears on close
-      const targetId = lastViewedAssetIdRef.current;
-      requestAnimationFrame(() => {
-        if (targetId) {
-          const btn = tileButtonRefs.current.get(targetId);
-          if (btn) {
-            btn.focus();
-            return;
-          }
-        }
-        scrollContainerRef.current?.focus();
-      });
+      // Queue focus restoration until App commits `inert={false}` on <main>
+      setPendingFocusAssetId(lastViewedAssetIdRef.current);
     }
     wasViewerOpenRef.current = isOpen;
   }, [viewerIndex, onViewerOpenChange]);
 
+  // Restore focus (and scroll into view if navigated via Previous/Next) once background is no longer inert
+  useEffect(() => {
+    if (!pendingFocusAssetId || viewerOpen) {
+      return;
+    }
+
+    const el = scrollContainerRef.current;
+    if (!el || el.closest("[inert]")) {
+      return;
+    }
+
+    const idx = reconciledItems.findIndex((it) => it.assetId === pendingFocusAssetId);
+    if (idx === -1) {
+      setPendingFocusAssetId(null);
+      el.focus();
+      return;
+    }
+
+    const row = Math.floor(idx / columns);
+    const rowTop = row * ROW_HEIGHT;
+    const rowBottom = rowTop + TILE_SIZE;
+    const innerHeight = Math.max(TILE_SIZE, el.clientHeight - GRID_GAP * 2);
+
+    if (rowTop < el.scrollTop) {
+      el.scrollTop = rowTop;
+      setScrollTop(rowTop);
+      return;
+    }
+    if (rowBottom > el.scrollTop + innerHeight) {
+      const nextScrollTop = Math.max(0, rowBottom - innerHeight);
+      el.scrollTop = nextScrollTop;
+      setScrollTop(nextScrollTop);
+      return;
+    }
+
+    const btn = tileButtonRefs.current.get(pendingFocusAssetId);
+    if (!btn) {
+      return;
+    }
+
+    setRestoredFocusAssetId(pendingFocusAssetId);
+    btn.focus({ preventScroll: true });
+    setPendingFocusAssetId(null);
+  }, [
+    pendingFocusAssetId,
+    viewerOpen,
+    reconciledItems,
+    columns,
+    visibleRange.firstIndex,
+    visibleRange.lastIndex,
+  ]);
+
   const activeViewerItem =
-    viewerIndex !== null && viewerIndex >= 0 && viewerIndex < items.length
-      ? items[viewerIndex]
+    viewerIndex !== null && viewerIndex >= 0 && viewerIndex < reconciledItems.length
+      ? reconciledItems[viewerIndex]
       : null;
 
   const viewerPreviewFailed =
     activeViewerItem !== null &&
     reconcileViewerPreviewFailure(viewerPreviewFailure, activeViewerItem) !== null;
 
-  // Fetch `get_asset` details when active viewer item changes
+  // Reconcile preview failure whenever active viewer item or its availability changes
   useEffect(() => {
     setViewerPreviewFailure((prev) =>
       reconcileViewerPreviewFailure(prev, activeViewerItem),
     );
-    if (!activeViewerItem) {
+    if (activeViewerItem) {
+      lastViewedAssetIdRef.current = activeViewerItem.assetId;
+    }
+  }, [activeViewerItem]);
+
+  // Fetch `get_asset` details when active viewer asset changes
+  const activeViewerAssetId = activeViewerItem?.assetId ?? null;
+  useEffect(() => {
+    if (!activeViewerAssetId) {
       setViewerDetail(null);
       setViewerDetailError(null);
       return;
     }
-    lastViewedAssetIdRef.current = activeViewerItem.assetId;
     setViewerDetail(null);
     setViewerDetailError(null);
 
     let cancelled = false;
-    void getAsset(activeViewerItem.assetId).then((res) => {
+    void getAsset(activeViewerAssetId).then((res) => {
       if (cancelled) return;
       if (res.status === "ok") {
         setViewerDetail(res.data);
@@ -301,7 +377,7 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
     return () => {
       cancelled = true;
     };
-  }, [activeViewerItem]);
+  }, [activeViewerAssetId]);
 
   // Keyboard navigation in viewer: Escape to close, Left/Right through loaded list
   useEffect(() => {
@@ -317,16 +393,16 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
       } else if (e.key === "ArrowRight") {
         e.preventDefault();
         setViewerIndex((prev) =>
-          prev !== null && prev < items.length - 1 ? prev + 1 : prev,
+          prev !== null && prev < reconciledItems.length - 1 ? prev + 1 : prev,
         );
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [viewerIndex, items.length]);
+  }, [viewerIndex, reconciledItems.length]);
 
-  const totalRows = items.length > 0 ? Math.ceil(items.length / columns) : 0;
+  const totalRows = reconciledItems.length > 0 ? Math.ceil(reconciledItems.length / columns) : 0;
   const totalHeight = totalRows > 0 ? totalRows * ROW_HEIGHT - GRID_GAP : 0;
 
   const renderedRows: number[] = [];
@@ -368,7 +444,7 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
         <div style={{ display: "flex", alignItems: "baseline", gap: "0.75rem" }}>
           <h2 style={{ margin: 0, color: "#0f172a" }}>Photos</h2>
           <span style={{ fontSize: "0.9rem", color: "#334155" }}>
-            {items.length} loaded{nextCursor !== null ? "+" : ""}
+            {reconciledItems.length} loaded{nextCursor !== null ? "+" : ""}
           </span>
         </div>
 
@@ -393,7 +469,7 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
             }}
           >
             <option value="">All folders</option>
-            {roots.map((root) => (
+            {effectiveRoots.map((root) => (
               <option key={root.id} value={root.id}>
                 {root.label}
                 {root.status === "Offline" ? " (Not available)" : ""}
@@ -439,11 +515,11 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
         </div>
       )}
 
-      {loadingInitial && !listError && items.length === 0 && (
+      {loadingInitial && !listError && reconciledItems.length === 0 && (
         <p style={{ color: "#334155", margin: "2rem 0" }}>Loading photos…</p>
       )}
 
-      {!loadingInitial && !listError && items.length === 0 && (
+      {!loadingInitial && !listError && reconciledItems.length === 0 && (
         <p style={{ color: "#334155", margin: "2rem 0" }}>
           {selectedRootId === ""
             ? "No photos yet. Add a folder and press Scan."
@@ -451,7 +527,7 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
         </p>
       )}
 
-      {items.length > 0 && (
+      {reconciledItems.length > 0 && (
         <div
           ref={scrollContainerRef}
           aria-label="Photo grid"
@@ -470,8 +546,8 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
           <div style={{ position: "relative", height: `${totalHeight}px`, width: "100%" }}>
             {renderedRows.map((rowIndex) => {
               const rowStart = rowIndex * columns;
-              const rowEnd = Math.min(items.length, rowStart + columns);
-              const rowItems = items.slice(rowStart, rowEnd);
+              const rowEnd = Math.min(reconciledItems.length, rowStart + columns);
+              const rowItems = reconciledItems.slice(rowStart, rowEnd);
 
               return (
                 <div
@@ -506,9 +582,18 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
                             tileButtonRefs.current.delete(item.assetId);
                           }
                         }}
-                        className="pg-tile-btn"
+                        className={
+                          restoredFocusAssetId === item.assetId
+                            ? "pg-tile-btn pg-restored-focus"
+                            : "pg-tile-btn"
+                        }
                         aria-label={item.name}
                         onClick={() => handleOpenViewer(itemIndex, item.assetId)}
+                        onBlur={() => {
+                          if (restoredFocusAssetId === item.assetId) {
+                            setRestoredFocusAssetId(null);
+                          }
+                        }}
                         style={{
                           backgroundColor: showDecodeError
                             ? "#fef2f2"
@@ -663,19 +748,19 @@ export function PhotoGrid({ refreshSignal = 0, onViewerOpenChange }: PhotoGridPr
                 <button
                   type="button"
                   className="pg-viewer-btn"
-                  disabled={viewerIndex === items.length - 1}
+                  disabled={viewerIndex === reconciledItems.length - 1}
                   onClick={() =>
                     setViewerIndex((prev) =>
-                      prev !== null && prev < items.length - 1 ? prev + 1 : prev,
+                      prev !== null && prev < reconciledItems.length - 1 ? prev + 1 : prev,
                     )
                   }
                   style={{
                     padding: "0.4rem 0.8rem",
                     backgroundColor: "#1e293b",
-                    color: viewerIndex === items.length - 1 ? "#64748b" : "#f8fafc",
+                    color: viewerIndex === reconciledItems.length - 1 ? "#64748b" : "#f8fafc",
                     border: "1px solid #475569",
                     borderRadius: "4px",
-                    cursor: viewerIndex === items.length - 1 ? "not-allowed" : "pointer",
+                    cursor: viewerIndex === reconciledItems.length - 1 ? "not-allowed" : "pointer",
                   }}
                 >
                   Next

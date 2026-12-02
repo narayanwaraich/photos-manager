@@ -167,6 +167,7 @@ export type ListAssetsRequest = z.infer<typeof ListAssetsRequestSchema>;
 
 export const AssetListItemSchema = z.object({
   assetId: z.string(),
+  rootId: z.string(),
   name: z.string(),
   format: z.string().nullable(),
   available: z.boolean(),

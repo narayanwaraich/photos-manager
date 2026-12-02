@@ -55,9 +55,13 @@ interface ScanOutcomeState {
 
 interface LibraryFoldersProps {
   onLibraryChanged?: () => void;
+  onRootsUpdated?: (roots: RootSummary[]) => void;
 }
 
-export function LibraryFolders({ onLibraryChanged }: LibraryFoldersProps = {}) {
+export function LibraryFolders({
+  onLibraryChanged,
+  onRootsUpdated,
+}: LibraryFoldersProps = {}) {
   const [roots, setRoots] = useState<RootSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [adding, setAdding] = useState(false);
@@ -90,13 +94,14 @@ export function LibraryFolders({ onLibraryChanged }: LibraryFoldersProps = {}) {
     const res = await listRoots();
     if (res.status === "ok") {
       setRoots(res.data);
+      onRootsUpdated?.(res.data);
     } else {
       setGeneralError(res.error.message);
     }
     if (!isQuiet) {
       setLoading(false);
     }
-  }, []);
+  }, [onRootsUpdated]);
 
   useEffect(() => {
     void fetchRoots();

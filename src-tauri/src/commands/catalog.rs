@@ -52,6 +52,7 @@ pub struct ListAssetsRequestDto {
 #[serde(rename_all = "camelCase")]
 pub struct AssetListItemDto {
     pub asset_id: String,
+    pub root_id: String,
     pub name: String,
     pub format: Option<String>,
     pub available: bool,
@@ -153,6 +154,7 @@ pub async fn list_assets_impl(
         .into_iter()
         .map(|row| AssetListItemDto {
             asset_id: row.asset_id,
+            root_id: row.root_id,
             name: row.name,
             format: row.format,
             available: row.root_status == RootStatus::Active,
@@ -468,14 +470,17 @@ mod tests {
             .expect("list_assets");
         assert_eq!(res.items.len(), 3);
         assert_eq!(res.items[0].asset_id, "a1");
+        assert_eq!(res.items[0].root_id, "r_active");
         assert!(res.items[0].available);
         assert!(!res.items[0].has_error);
 
         assert_eq!(res.items[1].asset_id, "a2");
+        assert_eq!(res.items[1].root_id, "r_offline");
         assert!(!res.items[1].available);
         assert!(!res.items[1].has_error);
 
         assert_eq!(res.items[2].asset_id, "a3");
+        assert_eq!(res.items[2].root_id, "r_active");
         assert!(res.items[2].available);
         assert!(res.items[2].has_error);
     }
@@ -760,6 +765,7 @@ mod tests {
         let resp = ListAssetsResponseDto {
             items: vec![AssetListItemDto {
                 asset_id: "a1".to_string(),
+                root_id: "r1".to_string(),
                 name: "photo.jpg".to_string(),
                 format: Some("jpeg".to_string()),
                 available: true,
@@ -774,6 +780,7 @@ mod tests {
             serde_json::json!({
                 "items": [{
                     "assetId": "a1",
+                    "rootId": "r1",
                     "name": "photo.jpg",
                     "format": "jpeg",
                     "available": true,

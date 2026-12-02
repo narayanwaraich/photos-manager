@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { getAppInfo, type AppInfoDto } from "./lib/tauri";
+import { getAppInfo, type AppInfoDto, type RootSummary } from "./lib/tauri";
 import { LibraryFolders } from "./components/LibraryFolders";
 import { PhotoGrid } from "./components/PhotoGrid";
 
@@ -15,6 +15,7 @@ export default function App() {
   const [appInfo, setAppInfo] = useState<AppInfoDto | null>(null);
   const [appInfoError, setAppInfoError] = useState<string | null>(null);
   const [libraryRevision, setLibraryRevision] = useState<number>(0);
+  const [liveRoots, setLiveRoots] = useState<RootSummary[] | null>(null);
   const [viewerOpen, setViewerOpen] = useState<boolean>(false);
 
   const handleLibraryChanged = useCallback(() => {
@@ -86,9 +87,14 @@ export default function App() {
 
       {appInfo && (
         <>
-          <LibraryFolders onLibraryChanged={handleLibraryChanged} />
+          <LibraryFolders
+            onLibraryChanged={handleLibraryChanged}
+            onRootsUpdated={setLiveRoots}
+          />
           <PhotoGrid
             refreshSignal={libraryRevision}
+            liveRoots={liveRoots}
+            viewerOpen={viewerOpen}
             onViewerOpenChange={setViewerOpen}
           />
         </>

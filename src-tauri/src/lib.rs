@@ -232,6 +232,24 @@ pub fn run() {
                             std::process::exit(1);
                         }
                     };
+                    let probe_pool = pool.clone();
+                    let probe_processor: std::sync::Arc<dyn image_pipeline::ImageProcessor> =
+                        std::sync::Arc::clone(&processor)
+                            as std::sync::Arc<dyn image_pipeline::ImageProcessor>;
+                    let probe_cache_dir = app_cache_dir.clone();
+                    let probe_fixture = image_pipeline::derivatives::find_bundled_heic_fixture(
+                        app.path().resource_dir().ok().as_deref(),
+                    );
+                    tauri::async_runtime::spawn(async move {
+                        let _ = image_pipeline::derivatives::startup_reconcile_decoder_signature(
+                            &probe_pool,
+                            probe_processor,
+                            probe_fixture,
+                            probe_cache_dir,
+                            image_pipeline::PROCESSOR_VERSION,
+                        )
+                        .await;
+                    });
                     let derivative_service =
                         std::sync::Arc::new(image_pipeline::derivatives::DerivativeService::new(
                             pool.clone(),

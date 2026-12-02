@@ -24,6 +24,7 @@ pub struct ListAssetsFilter {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetListItemRecord {
     pub asset_id: String,
+    pub root_id: String,
     pub name: String,
     pub format: Option<String>,
     pub root_status: RootStatus,
@@ -57,7 +58,7 @@ pub struct AssetDetailRecord {
 pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
     match (has_root, has_cursor) {
         (false, false) => {
-            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+            "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
              FROM files f INDEXED BY idx_files_mtime
@@ -70,7 +71,7 @@ pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
              LIMIT ?;"
         }
         (false, true) => {
-            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+            "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
              FROM files f INDEXED BY idx_files_mtime
@@ -84,7 +85,7 @@ pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
              LIMIT ?;"
         }
         (true, false) => {
-            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+            "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
              FROM files f INDEXED BY idx_files_mtime
@@ -98,7 +99,7 @@ pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
              LIMIT ?;"
         }
         (true, true) => {
-            "SELECT a.id AS asset_id, f.name AS name, a.format AS format,
+            "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
              FROM files f INDEXED BY idx_files_mtime
@@ -147,6 +148,7 @@ pub async fn list_assets_page(
 
         items.push(AssetListItemRecord {
             asset_id: row.try_get("asset_id")?,
+            root_id: row.try_get("root_id")?,
             name: row.try_get("name")?,
             format: row.try_get("format")?,
             root_status,

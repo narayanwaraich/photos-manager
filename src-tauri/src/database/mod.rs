@@ -78,6 +78,58 @@ pub fn now_ms() -> Result<i64, CatalogueError> {
 /// Key in `app_settings` for the opt-in automatic scan setting (TASK-1G decision o, default false).
 pub const AUTO_SCAN_SETTING_KEY: &str = "auto_scan";
 
+/// Key in `app_settings` for the startup decoder capability signature (TASK-2A R11b, D46).
+pub const DECODER_SIGNATURE_SETTING_KEY: &str = "decoder_signature";
+
+/// Compares `current_signature` against the stored `decoder_signature` in `app_settings`.
+/// If `current_signature` is `None` (unknown probe outcome), does nothing and returns `Ok(false)`.
+/// If none is stored or the stored signature differs, resets `assets.status = 'error'` to
+/// `'present'` and stores the new signature atomically in one transaction.
+pub async fn reconcile_decoder_signature_and_reset_errors(
+    pool: &SqlitePool,
+    current_signature: Option<&str>,
+    now_ms: i64,
+) -> Result<bool, CatalogueError> {
+    let Some(sig) = current_signature else {
+        return Ok(false);
+    };
+
+    let mut tx = pool.begin().await?;
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT value_json FROM app_settings WHERE key = ?;")
+            .bind(DECODER_SIGNATURE_SETTING_KEY)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+    let stored =
+        row.map(|(value_json,)| serde_json::from_str::<String>(&value_json).unwrap_or(value_json));
+
+    if stored.as_deref() == Some(sig) {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
+    sqlx::query("UPDATE assets SET status = 'present', updated_at_ms = ? WHERE status = 'error';")
+        .bind(now_ms)
+        .execute(&mut *tx)
+        .await?;
+
+    let value_json = serde_json::to_string(sig)
+        .map_err(|e| CatalogueError::Database(sqlx::Error::Decode(Box::new(e))))?;
+    sqlx::query(
+        "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms;",
+    )
+    .bind(DECODER_SIGNATURE_SETTING_KEY)
+    .bind(value_json)
+    .bind(now_ms)
+    .execute(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}
+
 /// Reads the `auto_scan` boolean setting from `app_settings`, defaulting to `false` when absent.
 pub async fn get_auto_scan(conn: &mut SqliteConnection) -> Result<bool, CatalogueError> {
     let row: Option<(String,)> =

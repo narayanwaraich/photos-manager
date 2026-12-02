@@ -7,13 +7,13 @@ use std::time::Duration;
 use tokio::sync::{watch, Semaphore};
 
 use crate::database::{
-    get_asset_for_derivative, get_derivative, mark_asset_error, now_ms, upsert_derivative,
-    DerivativeRow,
+    get_asset_for_derivative, get_derivative, mark_asset_error, now_ms,
+    reconcile_decoder_signature_and_reset_errors, upsert_derivative, DerivativeRow,
 };
-use crate::domain::{AssetId, AssetStatus, FileStatus, RootStatus};
+use crate::domain::{AssetId, AssetStatus, CatalogueError, FileStatus, RootStatus};
 use crate::filesystem::blob_to_native;
 use crate::image_pipeline::{
-    DerivativeGenError, DerivativeKind, ImageProcessor, PROCESSOR_VERSION,
+    DerivativeGenError, DerivativeKind, ImageProcessor, ThumbnailGenOptions, PROCESSOR_VERSION,
 };
 
 pub const GENERATION_CONCURRENCY_LIMIT: usize = 2;
@@ -148,7 +148,7 @@ fn success_webp_response(bytes: Vec<u8>, is_head: bool) -> http::Response<Vec<u8
     resp
 }
 
-type InFlightReceiver = watch::Receiver<Option<Result<Vec<u8>, ProtocolError>>>;
+type InFlightSender = watch::Sender<Option<Result<Vec<u8>, ProtocolError>>>;
 
 /// Coordinates on-demand derivative lookup, single-flight deduplication,
 /// bounded concurrency, timeout handling, and atomic cache writes (TASK-2A f-k).
@@ -157,7 +157,7 @@ pub struct DerivativeService {
     cache_dir: PathBuf,
     processor: Arc<dyn ImageProcessor>,
     semaphore: Arc<Semaphore>,
-    in_flight: Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightReceiver>>>,
+    in_flight: Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightSender>>>,
     generation_timeout: Duration,
     processor_version: i64,
 }
@@ -197,6 +197,14 @@ impl DerivativeService {
     #[cfg(test)]
     pub fn available_permits(&self) -> usize {
         self.semaphore.available_permits()
+    }
+
+    #[cfg(test)]
+    pub fn in_flight_len(&self) -> usize {
+        self.in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub async fn get_or_generate(
@@ -277,11 +285,11 @@ impl DerivativeService {
                 .in_flight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing_rx) = guard.get(&key) {
-                existing_rx.clone()
+            if let Some(existing_tx) = guard.get(&key) {
+                existing_tx.subscribe()
             } else {
                 let (tx, rx) = watch::channel(None);
-                guard.insert(key.clone(), rx.clone());
+                guard.insert(key.clone(), tx.clone());
 
                 let pool = self.pool.clone();
                 let processor = Arc::clone(&self.processor);
@@ -294,8 +302,8 @@ impl DerivativeService {
                 tokio::spawn(async move {
                     struct CleanupGuard {
                         key: (AssetId, DerivativeKind),
-                        in_flight: Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightReceiver>>>,
-                        tx: watch::Sender<Option<Result<Vec<u8>, ProtocolError>>>,
+                        in_flight: Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightSender>>>,
+                        tx: InFlightSender,
                         sent: bool,
                     }
                     impl Drop for CleanupGuard {
@@ -304,7 +312,12 @@ impl DerivativeService {
                                 .in_flight
                                 .lock()
                                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            guard.remove(&self.key);
+                            if guard
+                                .get(&self.key)
+                                .is_some_and(|cur| cur.same_channel(&self.tx))
+                            {
+                                guard.remove(&self.key);
+                            }
                             if !self.sent {
                                 let _ = self.tx.send(Some(Err(ProtocolError::NotFound)));
                             }
@@ -313,7 +326,7 @@ impl DerivativeService {
 
                     let mut cleanup = CleanupGuard {
                         key: spawned_key.clone(),
-                        in_flight,
+                        in_flight: Arc::clone(&in_flight),
                         tx,
                         sent: false,
                     };
@@ -322,10 +335,11 @@ impl DerivativeService {
                         &pool,
                         processor,
                         semaphore,
+                        &in_flight,
+                        &cleanup.tx,
                         timeout,
                         processor_version,
-                        &spawned_key.0,
-                        spawned_key.1,
+                        &spawned_key,
                         orig_path,
                         abs_path,
                         rel_path,
@@ -357,28 +371,71 @@ async fn run_generation_task(
     pool: &SqlitePool,
     processor: Arc<dyn ImageProcessor>,
     semaphore: Arc<Semaphore>,
+    in_flight: &Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightSender>>>,
+    tx: &InFlightSender,
     generation_timeout: Duration,
     processor_version: i64,
-    asset_id: &AssetId,
-    kind: DerivativeKind,
+    key: &(AssetId, DerivativeKind),
     orig_path: PathBuf,
     abs_path: PathBuf,
     rel_path: String,
     fingerprint: String,
 ) -> Result<Vec<u8>, ProtocolError> {
-    let permit = semaphore
-        .acquire_owned()
-        .await
-        .map_err(|_| ProtocolError::ServiceUnavailable)?;
+    let asset_id = &key.0;
+    let kind = key.1;
+
+    // R12 / D47: if every requester disappears while waiting for a permit, drop immediately
+    // without touching disk or libvips.
+    let permit = tokio::select! {
+        biased;
+        _ = tx.closed() => {
+            let mut guard = in_flight
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if tx.receiver_count() == 0 {
+                if guard.get(key).is_some_and(|cur| cur.same_channel(tx)) {
+                    guard.remove(key);
+                }
+                return Err(ProtocolError::NotFound);
+            }
+            drop(guard);
+            semaphore
+                .acquire_owned()
+                .await
+                .map_err(|_| ProtocolError::ServiceUnavailable)?
+        }
+        acquired = Arc::clone(&semaphore).acquire_owned() => {
+            acquired.map_err(|_| ProtocolError::ServiceUnavailable)?
+        }
+    };
+
+    // Re-check under `in_flight` lock right after permit acquisition so a drop racing with
+    // `acquire_owned()` also cancels before `spawn_blocking` starts.
+    {
+        let mut guard = in_flight
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if tx.receiver_count() == 0 {
+            if guard.get(key).is_some_and(|cur| cur.same_channel(tx)) {
+                guard.remove(key);
+            }
+            return Err(ProtocolError::NotFound);
+        }
+    }
 
     let options = kind.options();
     let abs_path_for_blocking = abs_path.clone();
+    let orig_path_for_blocking = orig_path.clone();
 
     // Move `permit` into the blocking task so that on timeout it stays held until
     // the blocking libvips call finishes (TASK-2A j).
     let blocking_handle = tokio::task::spawn_blocking(move || {
         let _held_permit = permit;
-        processor.generate_derivative_atomic(&orig_path, &abs_path_for_blocking, options)
+        processor.generate_derivative_atomic(
+            &orig_path_for_blocking,
+            &abs_path_for_blocking,
+            options,
+        )
     });
 
     let timed = tokio::time::timeout(generation_timeout, blocking_handle).await;
@@ -394,9 +451,29 @@ async fn run_generation_task(
         Ok(Ok(Err(gen_err))) => {
             match gen_err {
                 DerivativeGenError::DecodeFailed => {
-                    if let Ok(mut conn) = pool.acquire().await {
-                        let ts = now_ms().unwrap_or(0);
-                        let _ = mark_asset_error(&mut conn, asset_id, ts).await;
+                    // R11a / D46a: re-check off-executor that the original is still readable
+                    // and the root is still Active before persisting `assets.status = 'error'`.
+                    let orig_for_recheck = orig_path.clone();
+                    let still_openable = tokio::task::spawn_blocking(move || {
+                        std::fs::File::open(&orig_for_recheck).is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
+
+                    if still_openable {
+                        if let Ok(mut conn) = pool.acquire().await {
+                            let still_active = matches!(
+                                get_asset_for_derivative(&mut conn, asset_id).await,
+                                Ok(Some(src))
+                                    if src.root_status == RootStatus::Active
+                                        && src.file_status != FileStatus::Inaccessible
+                                        && src.file_status != FileStatus::Missing
+                            );
+                            if still_active {
+                                let ts = now_ms().unwrap_or(0);
+                                let _ = mark_asset_error(&mut conn, asset_id, ts).await;
+                            }
+                        }
                     }
                 }
                 DerivativeGenError::OriginalUnreadable
@@ -433,6 +510,146 @@ async fn run_generation_task(
     }
 
     Ok(bytes)
+}
+
+/// Outcome of probing the bundled HEIC fixture at startup (R11b, D46b).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeicProbeOutcome {
+    Supported,
+    Unsupported,
+    Unknown,
+}
+
+/// Locates the bundled `image_orientation_6.heic` fixture in packaged or dev builds.
+pub fn find_bundled_heic_fixture(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    const NAME: &str = "image_orientation_6.heic";
+
+    if let Some(dir) = resource_dir {
+        for rel in [
+            format!("resources/fixtures/{NAME}"),
+            format!("fixtures/{NAME}"),
+        ] {
+            let cand = dir.join(rel);
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            if let Some(contents) = parent.parent() {
+                for rel in [
+                    format!("Resources/resources/fixtures/{NAME}"),
+                    format!("Resources/fixtures/{NAME}"),
+                ] {
+                    let cand = contents.join(rel);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+            for rel in [
+                format!("resources/fixtures/{NAME}"),
+                format!("fixtures/{NAME}"),
+            ] {
+                let cand = parent.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+
+    if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
+        let cand = PathBuf::from(manifest_dir)
+            .join("resources")
+            .join("fixtures")
+            .join(NAME);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+
+    let compile_manifest_cand = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("resources")
+        .join("fixtures")
+        .join(NAME);
+    if compile_manifest_cand.is_file() {
+        return Some(compile_manifest_cand);
+    }
+
+    None
+}
+
+/// Runs a real HEIC decode probe off the Tokio executor into `cache_dir`.
+/// Missing fixture or non-decode errors return `Unknown` so they never reset `error` rows.
+pub async fn probe_heic_decoder(
+    processor: Arc<dyn ImageProcessor>,
+    fixture_path: Option<PathBuf>,
+    cache_dir: PathBuf,
+) -> HeicProbeOutcome {
+    let Some(path) = fixture_path else {
+        return HeicProbeOutcome::Unknown;
+    };
+    if !path.is_file() {
+        return HeicProbeOutcome::Unknown;
+    }
+
+    let probe_res = tokio::task::spawn_blocking(move || {
+        if std::fs::create_dir_all(&cache_dir).is_err() {
+            return HeicProbeOutcome::Unknown;
+        }
+        let probe_out = cache_dir.join(format!(".heic-probe-{}.webp", uuid::Uuid::now_v7()));
+        let res = processor.generate_derivative_atomic(
+            &path,
+            &probe_out,
+            ThumbnailGenOptions {
+                max_edge: 64,
+                quality: 80,
+            },
+        );
+        let _ = std::fs::remove_file(&probe_out);
+        match res {
+            Ok(_) => HeicProbeOutcome::Supported,
+            Err(DerivativeGenError::DecodeFailed) => HeicProbeOutcome::Unsupported,
+            Err(
+                DerivativeGenError::OriginalUnreadable
+                | DerivativeGenError::IoFailed
+                | DerivativeGenError::TooManyPixels,
+            ) => HeicProbeOutcome::Unknown,
+        }
+    })
+    .await;
+
+    probe_res.unwrap_or(HeicProbeOutcome::Unknown)
+}
+
+/// Builds the persisted decoder signature from `processor_version` and a known probe outcome.
+pub fn decoder_signature_from_probe(
+    processor_version: i64,
+    outcome: HeicProbeOutcome,
+) -> Option<String> {
+    match outcome {
+        HeicProbeOutcome::Supported => Some(format!("v{processor_version}:heic=1")),
+        HeicProbeOutcome::Unsupported => Some(format!("v{processor_version}:heic=0")),
+        HeicProbeOutcome::Unknown => None,
+    }
+}
+
+/// Probes the HEIC decoder off the UI thread and resets `assets.status = 'error'` once
+/// whenever the decoder signature is missing or changed (R11b, D46b).
+pub async fn startup_reconcile_decoder_signature(
+    pool: &SqlitePool,
+    processor: Arc<dyn ImageProcessor>,
+    fixture_path: Option<PathBuf>,
+    cache_dir: PathBuf,
+    processor_version: i64,
+) -> Result<bool, CatalogueError> {
+    let outcome = probe_heic_decoder(processor, fixture_path, cache_dir).await;
+    let signature = decoder_signature_from_probe(processor_version, outcome);
+    let ts = now_ms().unwrap_or(0);
+    reconcile_decoder_signature_and_reset_errors(pool, signature.as_deref(), ts).await
 }
 
 /// Handles an `asset-thumb` custom protocol request cleanly without Tauri runtime dependencies.
@@ -1193,5 +1410,500 @@ mod tests {
         }
         assert_eq!(slow_proc.finished.load(Ordering::SeqCst), 1);
         assert_eq!(svc.available_permits(), GENERATION_CONCURRENCY_LIMIT);
+    }
+
+    struct VanishingOriginalProcessor;
+
+    impl ImageProcessor for VanishingOriginalProcessor {
+        fn generate_thumbnail(
+            &self,
+            _input_path: &Path,
+            _output_path: &Path,
+            _max_edge: u32,
+        ) -> Result<ThumbnailResult, ImageProcessorError> {
+            unreachable!()
+        }
+
+        fn generate_derivative_atomic(
+            &self,
+            input_path: &Path,
+            _output_path: &Path,
+            _options: ThumbnailGenOptions,
+        ) -> Result<ThumbnailResult, DerivativeGenError> {
+            let _ = std::fs::remove_file(input_path);
+            Err(DerivativeGenError::DecodeFailed)
+        }
+
+        fn is_loader_supported(&self, _loader: &str) -> bool {
+            true
+        }
+
+        fn query_supported_loaders(&self) -> Vec<String> {
+            vec!["jpegload".to_string()]
+        }
+    }
+
+    struct FixedProbeProcessor {
+        outcome: Result<ThumbnailResult, DerivativeGenError>,
+    }
+
+    impl ImageProcessor for FixedProbeProcessor {
+        fn generate_thumbnail(
+            &self,
+            _input_path: &Path,
+            _output_path: &Path,
+            _max_edge: u32,
+        ) -> Result<ThumbnailResult, ImageProcessorError> {
+            unreachable!()
+        }
+
+        fn generate_derivative_atomic(
+            &self,
+            _input_path: &Path,
+            _output_path: &Path,
+            _options: ThumbnailGenOptions,
+        ) -> Result<ThumbnailResult, DerivativeGenError> {
+            self.outcome.clone()
+        }
+
+        fn is_loader_supported(&self, _loader: &str) -> bool {
+            true
+        }
+
+        fn query_supported_loaders(&self) -> Vec<String> {
+            vec!["heifload".to_string()]
+        }
+    }
+
+    #[tokio::test]
+    async fn decode_failure_with_vanishing_original_does_not_mark_error() {
+        let fix = setup_scanned_fixture(&[("image_plain.png", "photo.png")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let proc = Arc::new(VanishingOriginalProcessor);
+        let svc = DerivativeService::new(fix.pool.clone(), fix.cache_dir.clone(), proc);
+
+        let err = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await
+            .expect_err("vanishing file returns 404");
+        assert_eq!(err, ProtocolError::NotFound);
+
+        let status: (String,) = sqlx::query_as("SELECT status FROM assets WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .fetch_one(&fix.pool)
+            .await
+            .expect("query asset status");
+        assert_eq!(
+            status.0, "present",
+            "vanishing original must be treated as OriginalUnreadable, not error"
+        );
+    }
+
+    #[tokio::test]
+    async fn error_rows_reset_when_decoder_signature_changes() {
+        let fix = setup_scanned_fixture(&[
+            ("corrupt_truncated.jpg", "bad.jpg"),
+            ("image_plain.png", "good.png"),
+        ])
+        .await;
+
+        sqlx::query("UPDATE assets SET status = 'error';")
+            .execute(&fix.pool)
+            .await
+            .expect("mark all error");
+        sqlx::query(
+            "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES (?, ?, 100);",
+        )
+        .bind(crate::database::DECODER_SIGNATURE_SETTING_KEY)
+        .bind(serde_json::to_string("v1:heic=0").unwrap())
+        .execute(&fix.pool)
+        .await
+        .expect("seed old signature");
+
+        let heic_fixture = find_bundled_heic_fixture(None).expect("bundled heic fixture");
+        let proc = Arc::new(FixedProbeProcessor {
+            outcome: Ok(ThumbnailResult {
+                width: 48,
+                height: 64,
+            }),
+        });
+        let did_reset = startup_reconcile_decoder_signature(
+            &fix.pool,
+            proc,
+            Some(heic_fixture),
+            fix.cache_dir.clone(),
+            1,
+        )
+        .await
+        .expect("reconcile");
+        assert!(did_reset);
+
+        let error_count: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM assets WHERE status = 'error';")
+                .fetch_one(&fix.pool)
+                .await
+                .expect("count error");
+        assert_eq!(error_count.0, 0);
+
+        let stored: (String,) =
+            sqlx::query_as("SELECT value_json FROM app_settings WHERE key = ?;")
+                .bind(crate::database::DECODER_SIGNATURE_SETTING_KEY)
+                .fetch_one(&fix.pool)
+                .await
+                .expect("read sig");
+        assert_eq!(stored.0, r#""v1:heic=1""#);
+    }
+
+    #[tokio::test]
+    async fn error_rows_kept_when_signature_unchanged() {
+        let fix = setup_scanned_fixture(&[("corrupt_truncated.jpg", "bad.jpg")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+
+        sqlx::query("UPDATE assets SET status = 'error' WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .execute(&fix.pool)
+            .await
+            .expect("mark error");
+        sqlx::query(
+            "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES (?, ?, 100);",
+        )
+        .bind(crate::database::DECODER_SIGNATURE_SETTING_KEY)
+        .bind(serde_json::to_string("v1:heic=1").unwrap())
+        .execute(&fix.pool)
+        .await
+        .expect("seed matching signature");
+
+        let heic_fixture = find_bundled_heic_fixture(None).expect("bundled heic fixture");
+        let proc = Arc::new(FixedProbeProcessor {
+            outcome: Ok(ThumbnailResult {
+                width: 48,
+                height: 64,
+            }),
+        });
+        let did_reset = startup_reconcile_decoder_signature(
+            &fix.pool,
+            proc,
+            Some(heic_fixture),
+            fix.cache_dir.clone(),
+            1,
+        )
+        .await
+        .expect("reconcile");
+        assert!(!did_reset);
+
+        let status: (String,) = sqlx::query_as("SELECT status FROM assets WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .fetch_one(&fix.pool)
+            .await
+            .expect("status");
+        assert_eq!(status.0, "error");
+    }
+
+    #[tokio::test]
+    async fn missing_signature_resets_once() {
+        let fix = setup_scanned_fixture(&[("corrupt_truncated.jpg", "bad.jpg")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+
+        sqlx::query("UPDATE assets SET status = 'error' WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .execute(&fix.pool)
+            .await
+            .expect("mark error");
+
+        let heic_fixture = find_bundled_heic_fixture(None).expect("bundled heic fixture");
+        let proc = Arc::new(FixedProbeProcessor {
+            outcome: Err(DerivativeGenError::DecodeFailed),
+        });
+
+        let first_reset = startup_reconcile_decoder_signature(
+            &fix.pool,
+            proc.clone(),
+            Some(heic_fixture.clone()),
+            fix.cache_dir.clone(),
+            1,
+        )
+        .await
+        .expect("first reconcile");
+        assert!(first_reset);
+
+        let status_after_first: (String,) =
+            sqlx::query_as("SELECT status FROM assets WHERE id = ?;")
+                .bind(asset_id.as_str())
+                .fetch_one(&fix.pool)
+                .await
+                .expect("status");
+        assert_eq!(status_after_first.0, "present");
+
+        // Mark error again and run startup check a second time: must NOT reset again
+        sqlx::query("UPDATE assets SET status = 'error' WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .execute(&fix.pool)
+            .await
+            .expect("re-mark error");
+
+        let second_reset = startup_reconcile_decoder_signature(
+            &fix.pool,
+            proc,
+            Some(heic_fixture),
+            fix.cache_dir.clone(),
+            1,
+        )
+        .await
+        .expect("second reconcile");
+        assert!(!second_reset);
+
+        let status_after_second: (String,) =
+            sqlx::query_as("SELECT status FROM assets WHERE id = ?;")
+                .bind(asset_id.as_str())
+                .fetch_one(&fix.pool)
+                .await
+                .expect("status");
+        assert_eq!(status_after_second.0, "error");
+    }
+
+    #[tokio::test]
+    async fn unknown_probe_result_changes_nothing() {
+        let fix = setup_scanned_fixture(&[("corrupt_truncated.jpg", "bad.jpg")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+
+        sqlx::query("UPDATE assets SET status = 'error' WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .execute(&fix.pool)
+            .await
+            .expect("mark error");
+
+        // Case 1: missing fixture with no stored signature
+        let ok_proc = Arc::new(FixedProbeProcessor {
+            outcome: Ok(ThumbnailResult {
+                width: 48,
+                height: 64,
+            }),
+        });
+        let did_reset_missing =
+            startup_reconcile_decoder_signature(&fix.pool, ok_proc, None, fix.cache_dir.clone(), 1)
+                .await
+                .expect("missing fixture reconcile");
+        assert!(!did_reset_missing);
+
+        let sig_row: Option<(String,)> =
+            sqlx::query_as("SELECT value_json FROM app_settings WHERE key = ?;")
+                .bind(crate::database::DECODER_SIGNATURE_SETTING_KEY)
+                .fetch_optional(&fix.pool)
+                .await
+                .expect("check sig");
+        assert!(sig_row.is_none());
+
+        // Seed existing signature, then run with non-decode probe error (IoFailed)
+        sqlx::query(
+            "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES (?, ?, 100);",
+        )
+        .bind(crate::database::DECODER_SIGNATURE_SETTING_KEY)
+        .bind(serde_json::to_string("v1:heic=0").unwrap())
+        .execute(&fix.pool)
+        .await
+        .expect("seed sig");
+
+        let heic_fixture = find_bundled_heic_fixture(None).expect("bundled heic fixture");
+        let io_proc = Arc::new(FixedProbeProcessor {
+            outcome: Err(DerivativeGenError::IoFailed),
+        });
+        let did_reset_io = startup_reconcile_decoder_signature(
+            &fix.pool,
+            io_proc,
+            Some(heic_fixture),
+            fix.cache_dir.clone(),
+            1,
+        )
+        .await
+        .expect("io error reconcile");
+        assert!(!did_reset_io);
+
+        let status: (String,) = sqlx::query_as("SELECT status FROM assets WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .fetch_one(&fix.pool)
+            .await
+            .expect("status");
+        assert_eq!(status.0, "error");
+
+        let stored: (String,) =
+            sqlx::query_as("SELECT value_json FROM app_settings WHERE key = ?;")
+                .bind(crate::database::DECODER_SIGNATURE_SETTING_KEY)
+                .fetch_one(&fix.pool)
+                .await
+                .expect("read sig");
+        assert_eq!(stored.0, r#""v1:heic=0""#);
+    }
+
+    struct QueuedDropTestProcessor {
+        inner: VipsImageProcessor,
+        blocker_names: std::collections::HashSet<String>,
+        entered_tx: tokio::sync::mpsc::UnboundedSender<String>,
+        release_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl ImageProcessor for QueuedDropTestProcessor {
+        fn generate_thumbnail(
+            &self,
+            input_path: &Path,
+            output_path: &Path,
+            max_edge: u32,
+        ) -> Result<ThumbnailResult, ImageProcessorError> {
+            self.inner
+                .generate_thumbnail(input_path, output_path, max_edge)
+        }
+
+        fn generate_derivative_atomic(
+            &self,
+            input_path: &Path,
+            output_path: &Path,
+            options: ThumbnailGenOptions,
+        ) -> Result<ThumbnailResult, DerivativeGenError> {
+            let name = input_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
+            let _ = self.entered_tx.send(name.clone());
+
+            if self.blocker_names.contains(&name) {
+                let (lock, cvar) = &*self.release_gate;
+                let mut released = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*released {
+                    released = cvar
+                        .wait(released)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            }
+
+            self.inner
+                .generate_derivative_atomic(input_path, output_path, options)
+        }
+
+        fn is_loader_supported(&self, loader: &str) -> bool {
+            self.inner.is_loader_supported(loader)
+        }
+
+        fn query_supported_loaders(&self) -> Vec<String> {
+            self.inner.query_supported_loaders()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn queued_generation_with_no_waiter_is_dropped() {
+        let fix = setup_scanned_fixture(&[
+            ("image_plain.png", "b1.png"),
+            ("image_plain.png", "b2.png"),
+            ("image_plain.png", "q1.png"),
+            ("image_plain.png", "q2.png"),
+            ("image_plain.png", "q3.png"),
+            ("image_plain.png", "stay.png"),
+        ])
+        .await;
+
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT a.id, f.name FROM assets a JOIN files f ON a.primary_file_id = f.id;",
+        )
+        .fetch_all(&fix.pool)
+        .await
+        .expect("fetch assets");
+        let id_for = |name: &str| -> AssetId {
+            let found = rows.iter().find(|(_, n)| n == name).expect("asset present");
+            AssetId::from(found.0.clone())
+        };
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let blocker_names = ["b1.png".to_string(), "b2.png".to_string()]
+            .into_iter()
+            .collect();
+
+        let proc = Arc::new(QueuedDropTestProcessor {
+            inner: VipsImageProcessor::new().expect("VipsImageProcessor"),
+            blocker_names,
+            entered_tx,
+            release_gate: Arc::clone(&release_gate),
+        });
+        let svc = Arc::new(DerivativeService::new(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+        ));
+
+        // 1. Occupy all generation permits (2) with b1 and b2
+        let mut blocker_handles = Vec::new();
+        for name in ["b1.png", "b2.png"] {
+            let s = Arc::clone(&svc);
+            let id = id_for(name);
+            blocker_handles.push(tokio::spawn(async move {
+                s.get_or_generate(&id, DerivativeKind::ThumbGrid).await
+            }));
+        }
+
+        // Wait via channel until both permits are occupied inside generate_derivative_atomic
+        let mut entered = Vec::new();
+        for _ in 0..GENERATION_CONCURRENCY_LIMIT {
+            entered.push(entered_rx.recv().await.expect("blocker entered"));
+        }
+        assert_eq!(svc.available_permits(), 0);
+
+        // 2. Queue N=3 requests to be aborted plus 1 live waiter while permits are taken
+        let mut aborted_handles = Vec::new();
+        for name in ["q1.png", "q2.png", "q3.png"] {
+            let s = Arc::clone(&svc);
+            let id = id_for(name);
+            aborted_handles.push(tokio::spawn(async move {
+                s.get_or_generate(&id, DerivativeKind::ThumbGrid).await
+            }));
+        }
+        let stay_id = id_for("stay.png");
+        let stay_svc = Arc::clone(&svc);
+        let stay_handle = tokio::spawn(async move {
+            stay_svc
+                .get_or_generate(&stay_id, DerivativeKind::ThumbGrid)
+                .await
+        });
+
+        while svc.in_flight_len() < 6 {
+            tokio::task::yield_now().await;
+        }
+
+        // 3. Abort the 3 queued requests and await cancellation before releasing permits
+        for h in aborted_handles {
+            h.abort();
+            let _ = h.await;
+        }
+
+        // 4. Release the blocked permits
+        {
+            let (lock, cvar) = &*release_gate;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *released = true;
+            cvar.notify_all();
+        }
+
+        for h in blocker_handles {
+            let res = h.await.expect("join blocker").expect("blocker ok");
+            assert!(!res.is_empty());
+        }
+        let stay_res = stay_handle.await.expect("join stay").expect("stay ok");
+        assert!(!stay_res.is_empty());
+
+        while let Ok(name) = entered_rx.try_recv() {
+            entered.push(name);
+        }
+        entered.sort();
+        assert_eq!(
+            entered,
+            vec![
+                "b1.png".to_string(),
+                "b2.png".to_string(),
+                "stay.png".to_string(),
+            ],
+            "aborted queued generations must be dropped without touching disk or libvips"
+        );
     }
 }
