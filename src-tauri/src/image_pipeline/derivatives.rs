@@ -562,21 +562,48 @@ pub fn find_bundled_heic_fixture(resource_dir: Option<&Path>) -> Option<PathBuf>
     }
 
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
-        let cand = PathBuf::from(manifest_dir)
-            .join("resources")
-            .join("fixtures")
-            .join(NAME);
-        if cand.is_file() {
-            return Some(cand);
+        let base = PathBuf::from(manifest_dir);
+        let staged = base.join("resources").join("fixtures").join(NAME);
+        if staged.is_file() {
+            return Some(staged);
+        }
+        if let Some(repo_root) = base.parent() {
+            let gen = repo_root
+                .join("tests")
+                .join("fixtures")
+                .join("generated")
+                .join(NAME);
+            if gen.is_file() {
+                return Some(gen);
+            }
         }
     }
 
-    let compile_manifest_cand = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+    let compile_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let compile_staged = compile_manifest
         .join("resources")
         .join("fixtures")
         .join(NAME);
-    if compile_manifest_cand.is_file() {
-        return Some(compile_manifest_cand);
+    if compile_staged.is_file() {
+        return Some(compile_staged);
+    }
+    if let Some(repo_root) = compile_manifest.parent() {
+        let compile_gen = repo_root
+            .join("tests")
+            .join("fixtures")
+            .join("generated")
+            .join(NAME);
+        if compile_gen.is_file() {
+            return Some(compile_gen);
+        }
+    }
+
+    let cwd_gen = PathBuf::from("tests")
+        .join("fixtures")
+        .join("generated")
+        .join(NAME);
+    if cwd_gen.is_file() {
+        return Some(cwd_gen);
     }
 
     None
