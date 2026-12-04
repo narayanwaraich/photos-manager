@@ -53,7 +53,15 @@ interface ScanOutcomeState {
   recorded?: boolean;
 }
 
-export function LibraryFolders() {
+interface LibraryFoldersProps {
+  onLibraryChanged?: () => void;
+  onRootsUpdated?: (roots: RootSummary[]) => void;
+}
+
+export function LibraryFolders({
+  onLibraryChanged,
+  onRootsUpdated,
+}: LibraryFoldersProps = {}) {
   const [roots, setRoots] = useState<RootSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [adding, setAdding] = useState(false);
@@ -86,13 +94,14 @@ export function LibraryFolders() {
     const res = await listRoots();
     if (res.status === "ok") {
       setRoots(res.data);
+      onRootsUpdated?.(res.data);
     } else {
       setGeneralError(res.error.message);
     }
     if (!isQuiet) {
       setLoading(false);
     }
-  }, []);
+  }, [onRootsUpdated]);
 
   useEffect(() => {
     void fetchRoots();
@@ -170,6 +179,7 @@ export function LibraryFolders() {
           setLatestWarnings(res.data.warnings);
         }
         await fetchRoots();
+        onLibraryChanged?.();
       }
     } else {
       setGeneralError(res.error.message);
@@ -212,6 +222,7 @@ export function LibraryFolders() {
       setPreviewingRootId(null);
       setPreviewTargetLabel("");
       await fetchRoots();
+      onLibraryChanged?.();
     } else {
       setGeneralError(res.error.message);
       if (res.error.code === "root_changed_since_preview") {
@@ -293,6 +304,7 @@ export function LibraryFolders() {
                   summaryText: formatCompletedSummary(
                     validEvent.counts,
                     validEvent.warningCount,
+                    Date.now(),
                   ),
                   warnings: validEvent.warnings,
                   recorded: validEvent.recorded,
@@ -311,6 +323,7 @@ export function LibraryFolders() {
             }
             // Quiet refresh roots list to update fileCount, lastScanAtMs, etc. without flickering (R6)
             void fetchRoots({ quiet: true });
+            onLibraryChanged?.();
             break;
 
           case "failed":
@@ -393,6 +406,7 @@ export function LibraryFolders() {
           return next;
         });
         await fetchRoots();
+        onLibraryChanged?.();
       }
     } else {
       setGeneralError(res.error.message);

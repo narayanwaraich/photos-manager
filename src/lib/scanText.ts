@@ -60,12 +60,16 @@ export function formatScanningProgress(filesSeen: number, foldersSeen: number): 
 }
 
 /**
- * Formats completed scan summary (Decision k).
+ * Formats completed scan summary (Decision k, D44).
+ * Includes the local finish time ("Scan completed at HH:MM:SS: ...") when known,
+ * using the same local-time helper as automatic scans.
  * Appends missing explanation when markedMissing > 0.
  */
 export function formatCompletedSummary(
   counts: ScanCounts,
   warningCount: number,
+  finishedAtMs?: number | null,
+  getParts?: (date: Date) => LocalTimeParts,
 ): string {
   const parts = [
     `${counts.new} new`,
@@ -76,7 +80,13 @@ export function formatCompletedSummary(
     `${counts.skippedByRule} skipped by rule`,
     `${warningCount} warnings`,
   ];
-  let summary = `Scan completed: ${parts.join(", ")}.`;
+  const timeText =
+    finishedAtMs !== null && finishedAtMs !== undefined
+      ? formatLocalTime24(finishedAtMs, getParts)
+      : null;
+  let summary = timeText
+    ? `Scan completed at ${timeText}: ${parts.join(", ")}.`
+    : `Scan completed: ${parts.join(", ")}.`;
   if (counts.markedMissing > 0) {
     summary +=
       " Missing means: not found on disk during this scan; the files are not deleted by the app.";

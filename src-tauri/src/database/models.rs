@@ -97,3 +97,17 @@ pub struct AssetRow {
     pub created_in_catalog_at_ms: i64,
     pub updated_at_ms: i64,
 }
+
+/// Row representation for `derivatives` table (spec §5.2).
+#[derive(Debug, Clone, PartialEq)]
+pub struct DerivativeRow {
+    pub id: String,
+    pub asset_id: AssetId,
+    pub kind: String,
+    pub cache_relative_path: String,
+    pub width: i64,
+    pub height: i64,
+    pub source_fingerprint: String,
+    pub processor_version: i64,
+    pub generated_at_ms: i64,
+}

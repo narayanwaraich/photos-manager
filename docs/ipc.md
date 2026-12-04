@@ -102,3 +102,44 @@ Tagged discriminated union on the `kind` field:
 
 - **UI refresh (decision q):** `LibraryFolders` polls `list_roots` every 5 s while visible (2 s while a scan is active) and pauses polling via `document.visibilityState` / `visibilitychange` whenever the window is hidden or in the background, requiring no extra Tauri capabilities.
 - **Watcher limits (decision r):** Filesystem watching is best effort. Network shares, cloud/iCloud-managed folders, Windows event buffer overflows, and macOS FSEvents event coalescing can miss or collapse events. A manual **Scan** always works, and when `auto_scan` is enabled the 24-hour reconciliation scan acts as the safety net for lost events. The directory walk stage on a dead network share remains uncancellable once inside a blocking OS call (risk 54).
+
+---
+
+## 6. On-Demand Derivatives, Custom Protocol & Catalogue Listing (TASK-2A)
+
+### Catalogue Commands (`src-tauri/src/commands/catalog.rs`)
+
+1. **`list_assets(request: { rootId?: string, cursor?: string, limit?: number }) -> Result<ListAssetsResponse, IpcError>`**
+   - Default `limit`: 200; hard maximum: 1000 (values outside `1..=1000` are clamped, not rejected).
+   - Keyset pagination ordered by `(files.modified_at_ms DESC, files.id DESC)` using index `idx_files_mtime`, over assets with `status IN ('present', 'error')`, primary file `status != 'missing'`, and root `status != 'removed'`.
+   - Offline roots' assets remain listed with `available: false` (spec §14.2).
+   - `cursor` is an opaque token (`c1_<hex>`) never constructed by the frontend; an unparseable cursor returns `invalid_cursor`.
+   - Item DTO: `{ assetId, name, format, available, hasError, version }` (`version` is `files.modified_at_ms` used only for `?v=`). Zero filesystem paths cross IPC.
+
+2. **`get_asset(assetId: string) -> Result<AssetDetail, IpcError>`**
+   - Returns `{ assetId, name, format, sizeBytes, modifiedAtMs, rootName, available, hasError, version }`, or `not_found`. Zero filesystem paths cross IPC.
+
+### On-Demand Derivative Serving (`asset-thumb` Protocol)
+
+- **URL shapes:**
+  - macOS / WKWebView: `asset-thumb://localhost/<asset_id>/<kind>[?v=<version>]`
+  - Windows / WebView2: `http://asset-thumb.localhost/<asset_id>/<kind>[?v=<version>]`
+  - `asset_id` must parse as a canonical UUID; `kind` must be `thumb_grid` (256 px, WebP q80) or `preview` (2048 px, WebP q85). Query string `?v=` is ignored by the server (WebView cache-busting only).
+  - Malformed methods/URLs return `400` or `404` with an empty body before touching the database or filesystem.
+- **Freshness & Cache Path:**
+  - Files are stored under `app_cache_dir()/derivatives/<kind>/<first2>/<asset_id>.webp` (`cache_relative_path` uses `/` on both OSes).
+  - `source_fingerprint` format: `<size_bytes>:<modified_at_ms>:<file_identity or "-">`.
+  - `processor_version`: `1`. Mismatched fingerprint/version or missing cache file triggers regeneration.
+- **Failures, Limits & Concurrency:**
+  - Unreadable original / non-Active root returns `404` with empty body and never marks `assets.status = 'error'`. Fresh cached derivatives continue to serve when a root is offline.
+  - Decode failure on a readable file sets `assets.status = 'error'`, returns `404`, and is not retried until a scan observes a changed fingerprint (which resets status to `present`).
+  - Images exceeding 200 megapixels are refused via header-only inspection before pixel decoding.
+  - Process-wide limit of 2 waiting-and-running generations (and `VIPS_OP_MUTEX` inside libvips) with a 30 s per-generation timeout (`503` without marking `error`; permit stays held until the blocking libvips call finishes because a blocking libvips call cannot be killed).
+  - Concurrent requests for the same `(asset_id, kind)` share one detached generation; aborting a WebView request does not cancel the generation.
+
+### Honest Limits (TASK-2A)
+
+- **Serial libvips generation:** `VIPS_OP_MUTEX` still serialises thumbnail generation one at a time inside libvips (parallel benchmark and tuning come in TASK-2B).
+- **First view speed:** The first view of a large uncached folder is slow while thumbnails are generated on demand; subsequent views serve directly from cache.
+- **No cache size cap yet:** Cache size cap and LRU eviction come in TASK-2B.
+- **UI scope:** The Phase 2A grid and viewer support folder filtering, manual windowing, and keyboard navigation (`Esc`, `ArrowLeft`, `ArrowRight`); timeline scrubber, search, folder tree, zoom/pan, and filmstrip are out of scope for 2A.

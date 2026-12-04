@@ -69,6 +69,7 @@ pub const ALL_CODES: &[&str] = &[
     "relocate_volume_mismatch",
     "relocate_content_mismatch",
     "volume_case_changed",
+    "invalid_cursor",
     "internal",
 ];
 
@@ -163,6 +164,7 @@ pub fn fixed_message_for_code(code: &str) -> &'static str {
         "volume_case_changed" => {
             "This drive now treats upper and lower case in names differently than when it was first added. Remove its folders from the app first, then add them again."
         }
+        "invalid_cursor" => "The pagination cursor is invalid.",
         _ => "An internal application error occurred.",
     }
 }
@@ -697,6 +699,7 @@ mod tests {
         emitted_codes.insert("job_not_found");
         emitted_codes.insert("root_offline");
         emitted_codes.insert("root_volume_changed");
+        emitted_codes.insert("invalid_cursor");
         emitted_codes.insert("internal");
 
         // Verify ALL_CODES has no stale entries that no error type emits
@@ -730,5 +733,26 @@ mod tests {
                 "TypeScript error code '{ts_code}' is not in Rust ALL_CODES"
             );
         }
+    }
+
+    #[test]
+    fn test_ipc_error_from_catalog_error() {
+        let invalid_cursor = crate::commands::CatalogError::InvalidCursor;
+        let ipc: IpcError = invalid_cursor.into();
+        assert_eq!(ipc.code, "invalid_cursor");
+        assert_eq!(ipc.message, fixed_message_for_code("invalid_cursor"));
+
+        let not_found = crate::commands::CatalogError::NotFound;
+        let ipc_nf: IpcError = not_found.into();
+        assert_eq!(ipc_nf.code, "not_found");
+        assert_eq!(ipc_nf.message, fixed_message_for_code("not_found"));
+
+        let db_err = crate::commands::CatalogError::Catalogue(CatalogueError::Database(
+            sqlx::Error::Configuration("secret_catalog_db_/Users/alice/photo.jpg".into()),
+        ));
+        let ipc_db: IpcError = db_err.into();
+        assert_eq!(ipc_db.code, "database");
+        assert!(!ipc_db.message.contains("secret_catalog_db"));
+        assert!(!ipc_db.message.contains("/Users/alice/photo.jpg"));
     }
 }

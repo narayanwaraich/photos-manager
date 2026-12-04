@@ -13,6 +13,11 @@ import {
   type RelocateRootResult,
   RemoveRootPreviewSchema,
   type RemoveRootPreview,
+  type ListAssetsRequest,
+  ListAssetsResponseSchema,
+  type ListAssetsResponse,
+  AssetDetailSchema,
+  type AssetDetail,
   StartScanResultSchema,
   type StartScanResult,
   ScanEventSchema,
@@ -21,6 +26,7 @@ import {
 
 export * from "./errorCodes";
 export * from "./schemas";
+export * from "./thumbUrl";
 
 /**
  * Common invocation helper for all typed Tauri commands.
@@ -148,4 +154,20 @@ export async function getAutoScan(): Promise<CommandResult<boolean>> {
  */
 export async function setAutoScan(enabled: boolean): Promise<CommandResult<boolean>> {
   return invokeCommand("set_auto_scan", { enabled }, z.boolean());
+}
+
+/**
+ * Lists catalog assets with keyset pagination (default 200, max 1000).
+ */
+export async function listAssets(
+  request: ListAssetsRequest = {},
+): Promise<CommandResult<ListAssetsResponse>> {
+  return invokeCommand("list_assets", { request }, ListAssetsResponseSchema);
+}
+
+/**
+ * Fetches viewer detail metadata for a single asset (no filesystem paths).
+ */
+export async function getAsset(assetId: string): Promise<CommandResult<AssetDetail>> {
+  return invokeCommand("get_asset", { assetId }, AssetDetailSchema);
 }
