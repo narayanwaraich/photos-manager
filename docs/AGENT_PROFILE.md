@@ -1,6 +1,6 @@
 # Coding agent profile: Gemini 4 Hydrogen
 
-Written 2026-11-25 by the orchestrator. **Updated 2026-12-04 (§4: 2A final; this file is `AGENT_PROFILE-33.md`, live copy `AGENT_PROFILE.md`).** **Updated 2026-12-02 (§4: 2A round 2).** **Updated 2026-11-29 (§4: 1G result).** **Updated 2026-11-26 (§6: owner decision "go big first", after the TASK-1F review).** For task planning it replaces §5 of `docs/ORCHESTRATION.md`. Recorded in `docs/STATUS.md` as D31 and D34 and in spec v2.1.7 (D31) and v2.1.8 (D34).
+Written 2026-11-25 by the orchestrator. **Updated 2026-12-04, evening (§7: owner override for TASK-2B, "one large task"; this file is `AGENT_PROFILE-34.md`, live copy `AGENT_PROFILE.md`).** **Updated 2026-12-04 (§4: 2A final).** **Updated 2026-12-02 (§4: 2A round 2).** **Updated 2026-11-29 (§4: 1G result).** **Updated 2026-11-26 (§6: owner decision "go big first", after the TASK-1F review).** For task planning it replaces §5 of `docs/ORCHESTRATION.md`. Recorded in `docs/STATUS.md` as D31 and D34 and in spec v2.1.7 (D31) and v2.1.8 (D34).
 
 **Owner decisions, 2026-11-25:** Hydrogen replaces Gemini 3.8 Flash entirely. Plan as if the agent quota is unlimited (the owner will say if that changes). Plan bigger tasks, but keep the evidence rules and the stop conditions. Treat every claim about Hydrogen as unproven until our own reviews show it, and learn as we go. The owner is trying effort `high` for a while.
 
@@ -111,3 +111,17 @@ A hurdle that is mine (an inconsistent task file, a wrong fact) does not count; 
 **Grow rule.** If a big task is accepted in 2 rounds or fewer with none of the triggers, the next one may be bigger again (more themes or about 15,000 lines), still under the "never" list. The owner may also say "bigger" or "smaller" at any time; that overrides this table.
 
 **What would change my mind about the review limit.** If I find, in a task of this size, a real defect that I missed in one session and the owner's gates did not catch, the limit is my reading, and the next task gets more gates (not fewer lines).
+
+## 7. Owner decision 2026-12-04: TASK-2B as one large task (D49 changed)
+
+**What was decided.** After 2A was accepted in round 3 (shrink trigger 1 fired), my proposal was to split the rest of Phase 2 into two smaller tasks (2B and 2C, each about 4,000 lines and two themes). The owner answered: "Let's try just one large task." His "bigger or smaller at any time" override in §6 applies, so TASK-2B has **four themes in five commits and about 9,000 changed lines**, which is more themes than the §6 table's 3 and about the limit of its lines (about 10,000), and the opposite of the shrink rule.
+
+**How it is made reviewable and cuttable** (so that the experiment teaches us something and does not just risk a fourth round):
+- The commits are ordered by importance and by risk: A1 scale foundation, A2 queue, B cache cap, C folder tree and arrow keys, D RAW (last, the first to drop). Each is green and pushed before the next; at about 7,500 lines or at a stop condition the agent stops at a green commit and the owner merges a smaller task.
+- Every theme keeps its named gate tests and mutation demonstrations; the Claims table, stop conditions and D17 are unchanged; a new report line says, for every behaviour that depends on a signal, who sends it and where in the source that was read.
+- The task says per theme what is a **pure function** (queue, wanted list, windows, tree, keys, cache text, frame summary): most of the new logic can be tested without the app.
+- I do not start the review of TASK-2B before the agent's report is complete; above about 5,000 lines the review goes in two sessions (code first, then tests and report), as §6 already says.
+
+**What I will record when 2B comes back** (on top of §4's list): rounds to accept; which commit (if any) the agent stopped at; size per commit against the estimates (A1 2,000; A2 1,800; B 1,400; C 2,300; D 1,200); which theme was hard; whether any shrink trigger fired; findings found only by the owner's manual checks; whether the signals rule was followed. **Reading of the result:** accepted in two rounds or fewer with no trigger means the §6 grow rule applies and the table's limits for a big task move up (more themes allowed); three or more rounds, or a stop at commit 3 or earlier, means the limit of the table (3 themes, about 10,000 lines) was right and the rule "one size smaller after trigger 1" stays as written. The owner's override is respected either way; I only record the data.
+
+**Unchanged:** effort `high`; Antigravity with Gemini 4 Hydrogen; no parallel agents; the agent never touches `AGENTS.md`, the spec, STATUS or NEXT_STEPS; "Never big" list of §6 (Phase 5 file operations, crossing a phase gate, a native-dependency build mixed with feature code).
