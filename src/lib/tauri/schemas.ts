@@ -157,9 +157,18 @@ export const RemoveRootPreviewSchema = z.object({
 
 export type RemoveRootPreview = z.infer<typeof RemoveRootPreviewSchema>;
 
+export const AssetFilterSchema = z.object({
+  rootId: z.string().optional(),
+  folderId: z.string().optional(),
+});
+
+export type AssetFilter = z.infer<typeof AssetFilterSchema>;
+
 export const ListAssetsRequestSchema = z.object({
   rootId: z.string().optional(),
+  folderId: z.string().optional(),
   cursor: z.string().optional(),
+  offset: z.number().int().nonnegative().optional(),
   limit: z.number().int().positive().optional(),
 });
 

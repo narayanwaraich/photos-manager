@@ -1,3 +1,5 @@
+#[cfg(test)]
+pub mod bench;
 pub mod commands;
 pub mod database;
 pub mod domain;
@@ -139,6 +141,7 @@ pub fn run() {
             commands::cancel_scan,
             commands::get_auto_scan,
             commands::set_auto_scan,
+            commands::count_assets,
             commands::list_assets,
             commands::get_asset,
         ])

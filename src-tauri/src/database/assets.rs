@@ -12,11 +12,19 @@ pub struct AssetListCursor {
     pub file_id: String,
 }
 
+/// Shared filter for `count_assets` and `list_assets` (TASK-2B A1 c, C t).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssetFilter {
+    pub root_id: Option<String>,
+    pub folder_id: Option<String>,
+}
+
 /// Filter parameters for `list_assets_page`.
 #[derive(Debug, Clone, Default)]
 pub struct ListAssetsFilter {
-    pub root_id: Option<String>,
+    pub filter: AssetFilter,
     pub cursor: Option<AssetListCursor>,
+    pub offset: Option<i64>,
     pub limit: i64,
 }
 
@@ -53,11 +61,47 @@ pub struct AssetDetailRecord {
     pub asset_status: AssetStatus,
 }
 
+/// Returns the exact SQL query used by `count_assets_by_filter`.
+pub fn count_assets_query_sql(has_root: bool) -> &'static str {
+    if has_root {
+        "SELECT COUNT(*) AS total
+         FROM files f
+         JOIN assets a ON a.primary_file_id = f.id
+         JOIN library_roots r ON r.id = f.root_id
+         WHERE f.root_id = ?
+           AND a.status IN ('present', 'error')
+           AND f.status != 'missing'
+           AND r.status != 'removed';"
+    } else {
+        "SELECT COUNT(*) AS total
+         FROM files f
+         JOIN assets a ON a.primary_file_id = f.id
+         JOIN library_roots r ON r.id = f.root_id
+         WHERE a.status IN ('present', 'error')
+           AND f.status != 'missing'
+           AND r.status != 'removed';"
+    }
+}
+
+/// Counts visible assets matching `filter` using the exact same visibility rules as `list_assets_page`.
+pub async fn count_assets_by_filter(
+    conn: &mut SqliteConnection,
+    filter: &AssetFilter,
+) -> Result<i64, CatalogueError> {
+    let sql = count_assets_query_sql(filter.root_id.is_some());
+    let mut q = sqlx::query_scalar::<_, i64>(sql);
+    if let Some(ref root_id) = filter.root_id {
+        q = q.bind(root_id);
+    }
+    let total = q.fetch_one(&mut *conn).await?;
+    Ok(total)
+}
+
 /// Returns the exact SQL query used by `list_assets_page` so `EXPLAIN QUERY PLAN` tests
 /// validate the real production SQL.
-pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
-    match (has_root, has_cursor) {
-        (false, false) => {
+pub fn list_assets_query_sql(has_root: bool, has_cursor: bool, has_offset: bool) -> &'static str {
+    match (has_root, has_cursor, has_offset) {
+        (false, false, false) => {
             "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
@@ -70,7 +114,20 @@ pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
              ORDER BY f.modified_at_ms DESC, f.id DESC
              LIMIT ?;"
         }
-        (false, true) => {
+        (false, false, true) => {
+            "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
+                    r.status AS root_status, a.status AS asset_status,
+                    f.id AS file_id, f.modified_at_ms AS modified_at_ms
+             FROM files f INDEXED BY idx_files_mtime
+             CROSS JOIN assets a ON a.primary_file_id = f.id
+             JOIN library_roots r ON r.id = f.root_id
+             WHERE a.status IN ('present', 'error')
+               AND f.status != 'missing'
+               AND r.status != 'removed'
+             ORDER BY f.modified_at_ms DESC, f.id DESC
+             LIMIT ? OFFSET ?;"
+        }
+        (false, true, _) => {
             "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
@@ -84,7 +141,7 @@ pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
              ORDER BY f.modified_at_ms DESC, f.id DESC
              LIMIT ?;"
         }
-        (true, false) => {
+        (true, false, false) => {
             "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
@@ -98,7 +155,21 @@ pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
              ORDER BY f.modified_at_ms DESC, f.id DESC
              LIMIT ?;"
         }
-        (true, true) => {
+        (true, false, true) => {
+            "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
+                    r.status AS root_status, a.status AS asset_status,
+                    f.id AS file_id, f.modified_at_ms AS modified_at_ms
+             FROM files f INDEXED BY idx_files_mtime
+             CROSS JOIN assets a ON a.primary_file_id = f.id
+             JOIN library_roots r ON r.id = f.root_id
+             WHERE f.root_id = ?
+               AND a.status IN ('present', 'error')
+               AND f.status != 'missing'
+               AND r.status != 'removed'
+             ORDER BY f.modified_at_ms DESC, f.id DESC
+             LIMIT ? OFFSET ?;"
+        }
+        (true, true, _) => {
             "SELECT a.id AS asset_id, f.root_id AS root_id, f.name AS name, a.format AS format,
                     r.status AS root_status, a.status AS asset_status,
                     f.id AS file_id, f.modified_at_ms AS modified_at_ms
@@ -116,23 +187,32 @@ pub fn list_assets_query_sql(has_root: bool, has_cursor: bool) -> &'static str {
     }
 }
 
-/// Fetches a keyset-paginated page of assets ordered by `(files.modified_at_ms DESC, files.id DESC)`.
+/// Fetches a keyset-paginated or offset-windowed page of assets ordered by
+/// `(files.modified_at_ms DESC, files.id DESC)`.
 pub async fn list_assets_page(
     conn: &mut SqliteConnection,
     filter: &ListAssetsFilter,
 ) -> Result<AssetListPageRecord, CatalogueError> {
     let limit = filter.limit.clamp(1, 1000);
     let fetch_limit = limit + 1;
-    let sql = list_assets_query_sql(filter.root_id.is_some(), filter.cursor.is_some());
+    let has_offset = filter.cursor.is_none() && filter.offset.is_some();
+    let sql = list_assets_query_sql(
+        filter.filter.root_id.is_some(),
+        filter.cursor.is_some(),
+        has_offset,
+    );
 
     let mut q = sqlx::query(sql);
-    if let Some(ref root_id) = filter.root_id {
+    if let Some(ref root_id) = filter.filter.root_id {
         q = q.bind(root_id);
     }
     if let Some(ref cursor) = filter.cursor {
         q = q.bind(cursor.modified_at_ms).bind(&cursor.file_id);
     }
     q = q.bind(fetch_limit);
+    if has_offset {
+        q = q.bind(filter.offset.unwrap_or(0));
+    }
 
     let rows = q.fetch_all(&mut *conn).await?;
     let has_more = rows.len() > limit as usize;

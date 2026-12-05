@@ -148,6 +148,39 @@ impl VipsImageProcessor {
         self.fail_after_temp_write
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
+
+    #[cfg(test)]
+    pub fn write_rgb_jpeg(
+        &self,
+        rgb: &[u8],
+        width: u32,
+        height: u32,
+        output_path: &Path,
+        quality: i32,
+    ) -> Result<(), ImageProcessorError> {
+        let output_str = output_path.to_str().ok_or_else(|| {
+            ImageProcessorError::Processing("Invalid non-UTF8 output path for libvips".into())
+        })?;
+        if let Some(parent) = output_path.parent() {
+            std::fs::create_dir_all(parent).map_err(ImageProcessorError::Io)?;
+        }
+        let _op_lock = lock_mutex(&VIPS_OP_MUTEX);
+        let img =
+            VipsImage::new_from_memory(rgb, width as i32, height as i32, 3, ops::BandFormat::Uchar)
+                .map_err(|e| {
+                    let detail = read_vips_error(&format!("{:?}", e));
+                    ImageProcessorError::Processing(format!("Image from memory failed: {detail}"))
+                })?;
+        let jpeg_opts = ops::JpegsaveOptions {
+            q: quality,
+            ..Default::default()
+        };
+        ops::jpegsave_with_opts(&img, output_str, &jpeg_opts).map_err(|e| {
+            let detail = read_vips_error(&format!("{:?}", e));
+            ImageProcessorError::Processing(format!("JPEG save failed: {detail}"))
+        })?;
+        Ok(())
+    }
 }
 
 impl ImageProcessor for VipsImageProcessor {

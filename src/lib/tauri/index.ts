@@ -13,6 +13,7 @@ import {
   type RelocateRootResult,
   RemoveRootPreviewSchema,
   type RemoveRootPreview,
+  type AssetFilter,
   type ListAssetsRequest,
   ListAssetsResponseSchema,
   type ListAssetsResponse,
@@ -157,7 +158,16 @@ export async function setAutoScan(enabled: boolean): Promise<CommandResult<boole
 }
 
 /**
- * Lists catalog assets with keyset pagination (default 200, max 1000).
+ * Counts catalog assets matching an optional filter (TASK-2B A1 c).
+ */
+export async function countAssets(
+  filter: AssetFilter = {},
+): Promise<CommandResult<number>> {
+  return invokeCommand("count_assets", { filter }, z.number().int().nonnegative());
+}
+
+/**
+ * Lists catalog assets with keyset pagination or offset windowing (default 200, max 1000).
  */
 export async function listAssets(
   request: ListAssetsRequest = {},
