@@ -1,18 +1,20 @@
-# Next steps (sync-35, written 2026-12-05, evening: TASK-2B round 1 reviewed)
+# Next steps (sync-36, written 2026-12-06: TASK-2B reviewed, verdict FIX small)
 
-**This file is `NEXT_STEPS-35.md`. The identical live copy is `NEXT_STEPS.md`. Older ones: `NEXT_STEPS-29.md` to `-34.md`, and `git log --oneline -- docs/NEXT_STEPS.md`.**
+**This file is `NEXT_STEPS-36.md`. The identical live copy is `NEXT_STEPS.md`. Older ones: `NEXT_STEPS-29.md` to `-35.md`, and `git log --oneline -- docs/NEXT_STEPS.md`.**
 
-**Where we are.** The agent finished commit 1 of TASK-2B (the grid that knows its total and loads windows, plus the 10k/100k generators and benchmarks) and stopped on my 100 ms limit, as the task told it to. **Verdict: commit 1 accepted for now, nothing merged, the task continues on `task/2B`.** The limit was my guess, so I replaced it with 300 ms and gave my reason in lesson 22. I also fixed three things in my own task text (the amendment): the test photos of the benchmark were 18 MB each (a phone photo is a few MB), one test takes over a minute and made CI six minutes slower, and your RAW folder holds three files, not one.
+**Where we are.** The agent finished all five commits of TASK-2B (8,415 changed lines, the last report commit is `96cffb8`). **Verdict: FIX (small).** Commits 2 to 5 (the thumbnail queue, the cache cap, the folder tree and arrow keys, RAW previews) are accepted for now, **nothing is merged**. The one real problem is your laptop: counting 100,000 photos takes 1.2 seconds and jumping to the middle takes 2.1 seconds there (the Mac needs 0.1 s). My rule said a small fix follows above 0.6 s. The rest is paperwork the agent must correct (tests with different names than I asked, two test-breaking experiments it did not run as written, a code comment that is now false, the report header). Your check of the grid at 10,000 and 100,000 photos passed on both machines.
 
-**What I need from you before the agent goes on:** you look at the new grid yourself, on both machines, with 10,000 and 100,000 generated photos. The tests prove the pieces. Only you can say whether dragging the scrollbar to the middle feels right. It also gives the laptop's list timings that I still do not have.
+**What I need from you before the agent goes on:** (1) the laptop numbers I do not have yet: the list speed measured quietly, the thumbnail speed with 1, 2 and 4 workers, and `REQUIRE_HEIC=1 pnpm verify`; (2) your own look at the five new features (the manual checks, Part C). The tests prove the pieces; only you can say whether a fast scroll over a cold cache fills in, whether the folder tree reads well, whether the arrow keys feel right and whether your DNG photos look right. Anything you find goes to the agent in the same restart, so it does not cost an extra round.
 
-**Order:** Part A (Mac, 10 minutes: commit sync-35 and merge it into the branch). Then Part B (Mac, about 40 minutes) and Part C (laptop, about 60 minutes, mostly the first release build) can run at the same time, one on each machine. **Do not start the agent until B and C are done:** it changes the files under you.
+**Order:** Part A (Mac, 10 minutes). Then Part B (laptop, mostly waiting) and Part C (both machines, about 45 minutes each) in whatever order suits you. Part D is optional. **Do not start the agent (Part E) until B and C are done:** it changes the files under you.
 
-**What I do not know yet** (the checks answer them): whether the sparse grid works at 100,000; whether the laptop is under 300 ms for the total and the deep windows; whether you keep your place when a scan finishes while you are scrolled down; the frame meter's figures.
+**What I do not know yet** (these checks answer it): whether a cold fast scroll fills in on both machines; whether the cache cap evicts and regenerates; whether the tree counts add up; whether the arrows and Tab behave; whether your DNGs look right in the app (the agent saw them upright on the Mac, in a test); whether the laptop really is slower because of its memory (the quiet re-run answers it); the laptop's thumbnail speed at four workers and whether it keeps enough memory free.
 
-## Part A: commit sync-35 and merge it into the branch (Mac, about 10 minutes)
+## Part A: commit sync-36 and merge it into the branch (Mac, about 10 minutes)
 
-Save `sync-35.zip` to `~/Downloads/`. It has 9 files: `docs/STATUS.md`, `docs/STATUS-35.md`, `docs/NEXT_STEPS.md`, `docs/NEXT_STEPS-35.md`, `docs/AGENT_PROFILE.md`, `docs/AGENT_PROFILE-35.md`, `docs/LEARNING-lesson22-35.md`, `reports/REVIEW-2B-35.md`, `tasks/TASK-2B-amendment-35.md`.
+Save `sync-36.zip` to `~/Downloads/`. It has 9 files: `docs/STATUS.md`, `docs/STATUS-36.md`, `docs/NEXT_STEPS.md`, `docs/NEXT_STEPS-36.md`, `docs/AGENT_PROFILE.md`, `docs/AGENT_PROFILE-36.md`, `docs/LEARNING-lesson23-36.md`, `reports/REVIEW-2B-36.md`, `tasks/TASK-2B-amendment-36.md`.
+
+**A1.**
 
 ```bash
 cd ~/Desktop/Projects/photos-manager
@@ -20,99 +22,64 @@ git status --short
 git checkout main
 git pull
 git log --oneline -3
-unzip -o ~/Downloads/sync-35.zip -d ~/Desktop/sync-35-unpacked
-cp ~/Desktop/sync-35-unpacked/docs/STATUS.md docs/STATUS.md
-cp ~/Desktop/sync-35-unpacked/docs/STATUS-35.md docs/STATUS-35.md
-cp ~/Desktop/sync-35-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
-cp ~/Desktop/sync-35-unpacked/docs/NEXT_STEPS-35.md docs/NEXT_STEPS-35.md
-cp ~/Desktop/sync-35-unpacked/docs/AGENT_PROFILE.md docs/AGENT_PROFILE.md
-cp ~/Desktop/sync-35-unpacked/docs/AGENT_PROFILE-35.md docs/AGENT_PROFILE-35.md
-cp ~/Desktop/sync-35-unpacked/docs/LEARNING-lesson22-35.md docs/LEARNING-lesson22-35.md
-cp ~/Desktop/sync-35-unpacked/reports/REVIEW-2B-35.md reports/REVIEW-2B-35.md
-cp ~/Desktop/sync-35-unpacked/tasks/TASK-2B-amendment-35.md tasks/TASK-2B-amendment-35.md
+unzip -o ~/Downloads/sync-36.zip -d ~/Desktop/sync-36-unpacked
+cp ~/Desktop/sync-36-unpacked/docs/STATUS.md docs/STATUS.md
+cp ~/Desktop/sync-36-unpacked/docs/STATUS-36.md docs/STATUS-36.md
+cp ~/Desktop/sync-36-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
+cp ~/Desktop/sync-36-unpacked/docs/NEXT_STEPS-36.md docs/NEXT_STEPS-36.md
+cp ~/Desktop/sync-36-unpacked/docs/AGENT_PROFILE.md docs/AGENT_PROFILE.md
+cp ~/Desktop/sync-36-unpacked/docs/AGENT_PROFILE-36.md docs/AGENT_PROFILE-36.md
+cp ~/Desktop/sync-36-unpacked/docs/LEARNING-lesson23-36.md docs/LEARNING-lesson23-36.md
+cp ~/Desktop/sync-36-unpacked/reports/REVIEW-2B-36.md reports/REVIEW-2B-36.md
+cp ~/Desktop/sync-36-unpacked/tasks/TASK-2B-amendment-36.md tasks/TASK-2B-amendment-36.md
 git status --short
 ```
 
-Expected: the first `git status --short` prints nothing; `git log` starts with `docs: sync-34` (hash `4b44937`); the last `git status --short` prints exactly these 9 lines (order may differ):
+Expected: the first `git status --short` prints nothing; `git log` starts with `docs: sync-35` (`a14ef8c`); the last `git status --short` prints exactly these 9 lines (order may differ):
 
 ```
  M docs/AGENT_PROFILE.md
  M docs/NEXT_STEPS.md
  M docs/STATUS.md
-?? docs/AGENT_PROFILE-35.md
-?? docs/LEARNING-lesson22-35.md
-?? docs/NEXT_STEPS-35.md
-?? docs/STATUS-35.md
-?? reports/REVIEW-2B-35.md
-?? tasks/TASK-2B-amendment-35.md
+?? docs/AGENT_PROFILE-36.md
+?? docs/LEARNING-lesson23-36.md
+?? docs/NEXT_STEPS-36.md
+?? docs/STATUS-36.md
+?? reports/REVIEW-2B-36.md
+?? tasks/TASK-2B-amendment-36.md
 ```
 
-If the unzip folder is laid out differently, run `find ~/Desktop/sync-35-unpacked -type f` and send me the output. Then:
+If the unzip folder is laid out differently, run `find ~/Desktop/sync-36-unpacked -type f` and send me the output. Then:
+
+**A2.**
 
 ```bash
-git add docs/STATUS.md docs/STATUS-35.md docs/NEXT_STEPS.md docs/NEXT_STEPS-35.md docs/AGENT_PROFILE.md docs/AGENT_PROFILE-35.md docs/LEARNING-lesson22-35.md reports/REVIEW-2B-35.md tasks/TASK-2B-amendment-35.md
-git commit -m "docs: sync-35, review 2B round 1 (ACCEPT commit 1), amendment 35, lesson 22 [skip ci]"
+git add docs/STATUS.md docs/STATUS-36.md docs/NEXT_STEPS.md docs/NEXT_STEPS-36.md docs/AGENT_PROFILE.md docs/AGENT_PROFILE-36.md docs/LEARNING-lesson23-36.md reports/REVIEW-2B-36.md tasks/TASK-2B-amendment-36.md
+git commit -m "docs: sync-36, review 2B (FIX small, A2 to D accepted provisionally), amendment 36, lesson 23 [skip ci]"
 git push origin main
 git checkout task/2B
 git pull
-git merge main -m "merge main (sync-35 docs) into task/2B [skip ci]"
+git merge main -m "merge main (sync-36 docs) into task/2B [skip ci]"
 git push origin task/2B
 git log --oneline -4
 git status --short
 ```
 
-Expected: the merge prints `Merge made by the 'ort' strategy.` and a list of the 9 files; the top `git log` line is the merge commit, then `docs: sync-35`, then `docs(2B): add REPORT-2B`; `git status --short` prints nothing. **Keep the `git log` output.** If the merge stops with a conflict, do not fix it: send me the output.
+Expected: the merge prints `Merge made by the 'ort' strategy.` and the 9 files; the top `git log` line is the merge commit, then `docs: sync-36`, then `docs(2B): ...` (the report commit `96cffb8`) ; `git status --short` prints nothing. If the merge stops with a conflict, do not fix it: send me the output.
 
-## Part B: the A1 check on the Mac (about 40 minutes)
-
-You are on `task/2B`. First make the generated photos (outside the repository, in your home folder, **not** on the Desktop: the Projects folder is the one Syncthing watches, so keep these out of it):
+**A3. The CI history I could not read** (your last `gh run list` failed because of a stray `~` character in the paste). Run exactly this, one line:
 
 ```bash
-cd ~/Desktop/Projects/photos-manager
-mkdir -p ~/pm-bench
-PHOTOS_DEV_HOMEBREW=1 PM_BENCH_DIR=$HOME/pm-bench/cat-10k PM_BENCH_COUNT=10000 cargo test --manifest-path src-tauri/Cargo.toml --release bench_generate_catalogue_files -- --ignored --nocapture
-PHOTOS_DEV_HOMEBREW=1 PM_BENCH_DIR=$HOME/pm-bench/cat-100k PM_BENCH_COUNT=100000 cargo test --manifest-path src-tauri/Cargo.toml --release bench_generate_catalogue_files -- --ignored --nocapture
-du -sh ~/pm-bench/cat-10k ~/pm-bench/cat-100k
+gh run list --branch task/2B --limit 12 --json databaseId,conclusion,displayTitle,headSha
 ```
 
-Expected: each `cargo test` ends with a line `BENCH generated files=10000 ...` and then `files=100000 ...` and `test result: ok. 1 passed`. The first command may compile for several minutes. `du` shows a few hundred MB for the big folder. If a command says the folder exists and is not empty, you ran it twice: `rm -rf ~/pm-bench/cat-10k` (or `cat-100k`) and run it again. **Keep the two `BENCH generated` lines.**
+**Keep the whole output** (it is about 12 short records). It tells me how many commits were red in CI and why.
 
-Then run the app:
+## Part B: the laptop (Command Prompt, about 90 minutes, mostly waiting)
 
-```bash
-pnpm tauri dev
-```
+**Make the laptop quiet first.** Close the browser, the app, Spotify, everything that is not Command Prompt. Open Task Manager and wait until **Disk shows under 10 percent and Memory under 70 percent** for a minute. Your earlier screenshots showed disk 98 to 99 percent and memory 90 percent during the list benchmark, so those numbers may have been unfair to the laptop. If the disk stays busy (Windows Update, a search indexer, antivirus), write down what is busy; that is a result too.
 
-In the app:
-
-1. Add `~/pm-bench/cat-10k` as a library folder (the same button you used for your own photos; in the picker press Cmd+Shift+G and type `~/pm-bench/cat-10k`), press **Scan**, wait for it to finish. Then add `cat-100k` the same way and Scan it (about 2 to 5 minutes).
-2. **M1, 10,000.** In the folder drop-down above the grid choose the `cat-10k` folder. Read the total. Drag the scrollbar thumb to the very bottom, then to the middle, then to the top. Watch whether the thumb **jumps while photos load** (it should not) and whether the photos you land on appear (grey squares first, then pictures; the pictures are small coloured patterns that differ from one photo to the next). **Note: on a fast drag over a cold cache pictures may fill in slowly. That is the thumbnail queue, risk 86, which the next commits fix. Tell me only if pictures NEVER appear.**
-3. **M2, the frame meter.** Tick **Frame meter** (a small strip above the grid; it exists only in `pnpm tauri dev`). Drag the thumb from the top to the bottom and back, three times, each about 2 seconds. Read the three numbers (average frames per second, the worst frame in ms, frames longer than 20 ms). Take a screenshot with the strip visible.
-4. **M3, 100,000.** Choose the `cat-100k` folder. Read the total (should be 100,000). Drag the thumb to the middle and to the end. Roughly how long are the squares grey before pictures show (a guess in seconds is fine)? Does any square stay grey for more than 10 seconds? Read the frame meter again after the same three drags. Screenshot at the middle.
-5. **M4, a scan while scrolled.** Choose `cat-10k`, drag the thumb to the middle, then press **Scan** on the `cat-10k` card. When the scan finishes, what does the grid do: stays where it was / jumps to the top / shows "Loading photos…" and then something else? Write exactly what you see.
-6. **M5, memory.** With `cat-100k` chosen and the thumb in the middle, open Activity Monitor and write the memory of the same four lines as in 2A (`photos-manager`, `Graphics and Media`, `Networking`, `http://localhost:1420`) and name which column you read.
-7. Close the app with Cmd+Q. **Do not remove `cat-10k` and `cat-100k` from the app yet**: later checks use them.
-
-Answer sheet (copy it into a text file and fill it in; photos or screenshots: `c-m1`, `c-m2`, `c-m3` per machine):
-
-```
-M1 total shown for cat-10k:
-M1 thumb jumps while loading (yes/no):
-M1 can reach the end and see photos there (yes/no):
-M2 average fps / worst frame ms / frames over 20 ms:
-M3 total shown for cat-100k:
-M3 seconds grey in the middle (guess), any square grey over 10 s (yes/no):
-M3 frame meter after three drags:
-M4 what happened when the scan finished:
-M5 memory (four lines, column name):
-Anything else wrong or odd:
-```
-
-**If M1 to M4 show something clearly broken** (pictures never appear, the thumb cannot reach the end, the app freezes, the total is wrong): do not start the agent; bring the answer sheet to me (Part E).
-
-## Part C: the laptop (about 60 minutes, mostly the first build)
-
-**C1. The list timings (the numbers I am missing).** Open Command Prompt (not PowerShell):
+**B1. Get the branch and the quiet list benchmark** (the first `cargo test` may rebuild for a few minutes; it should be cached from last time):
 
 ```
 cd C:\Users\apsar\Projects\photos-manager
@@ -124,47 +91,134 @@ set VIPS_DIR=C:\vips
 set VIPS_LIB_DIR=C:\vips\lib
 set EXIFTOOL_DIR=C:\tools\exiftool
 set PATH=C:\vips\bin;C:\tools\exiftool;%PATH%
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_list_pages -- --ignored --nocapture > windows\bench-2B-lists.txt 2>&1
-findstr "list_pages" windows\bench-2B-lists.txt
+cargo test --manifest-path src-tauri\Cargo.toml --release bench_list_pages -- --ignored --nocapture > windows\bench-2B-lists-quiet.txt 2>&1
+findstr "BENCH" windows\bench-2B-lists-quiet.txt
+cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- --ignored --nocapture > windows\bench-2B-folders.txt 2>&1
+findstr "BENCH" windows\bench-2B-folders.txt
 ```
 
-Expected: `git status --short` prints nothing (if it lists files, send me the list); the `cargo test` line prints nothing on screen and **takes 15 to 30 minutes the first time** (it builds everything in release mode on 8 GB of memory; close other programs); the last command prints 12 lines starting `BENCH list_pages total=10000 ...` and `total=100000 ...` with `p50_ms`. **Bring `windows\bench-2B-lists.txt`.** If the build fails, send me the first red lines of that file (`type windows\bench-2B-lists.txt | more`).
+Expected: `git status --short` prints nothing (if it lists files, send me the list). Each benchmark prints its `BENCH` lines (the list one takes about 3 to 4 minutes at 100,000 photos). **Bring `windows\bench-2B-lists-quiet.txt` and `windows\bench-2B-folders.txt`.** Take a screenshot of Task Manager (Performance tab: Disk and Memory) **while the list benchmark runs**; you can open Task Manager again after you start it, and do nothing else on the machine.
 
-**C2. The A1 check on the laptop.** Same Command Prompt window (the four `set` lines are still active):
+**B2. The thumbnail benchmark at 1, 2 and 4 workers** (the numbers behind the "4 workers" decision):
 
 ```
-mkdir C:\pm-bench
-set PM_BENCH_DIR=C:\pm-bench\cat-10k
-set PM_BENCH_COUNT=10000
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_generate_catalogue_files -- --ignored --nocapture > windows\gen-10k.txt 2>&1
-set PM_BENCH_DIR=C:\pm-bench\cat-100k
-set PM_BENCH_COUNT=100000
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_generate_catalogue_files -- --ignored --nocapture > windows\gen-100k.txt 2>&1
-findstr "BENCH" windows\gen-10k.txt windows\gen-100k.txt
+mkdir C:\pm-bench\large
+set PM_BENCH_DIR=C:\pm-bench\large
+cargo test --manifest-path src-tauri\Cargo.toml --release bench_generate_large_jpegs -- --ignored --nocapture > windows\gen-large.txt 2>&1
+cargo test --manifest-path src-tauri\Cargo.toml --release bench_thumbnail_throughput -- --ignored --nocapture > windows\bench-2B.txt 2>&1
+findstr "BENCH" windows\gen-large.txt windows\bench-2B.txt
 ```
 
-Expected: two lines `BENCH generated files=10000 ...` and `files=100000 ...`. Then `pnpm tauri dev` in the same window and do **steps 1 to 7 of Part B** (in the folder picker type or paste `C:\pm-bench\cat-10k` and `C:\pm-bench\cat-100k`; in step 6 read the whole "Photos Manager" group in Task Manager and name the column). Fill the same answer sheet, **with "laptop" at the top.** If the laptop is too slow with 100,000 (the app freezes, memory over 90 percent), stop that step and write what happened: that is a result, not a failure. 10,000 alone is still worth sending.
+If `mkdir` says the folder exists and the generator refuses (it needs an empty folder), run `rmdir /s /q C:\pm-bench\large`, then `mkdir C:\pm-bench\large`, and repeat. Expected: one `BENCH ... min_file_bytes=...` line (between 2 and 6 million) and six `BENCH thumb_grid workers=... mutex=V0/V1 ...` lines. **Bring `windows\bench-2B.txt` and `windows\gen-large.txt`.** While the benchmark runs, watch Task Manager's Memory once and write the highest figure you see (no need to be exact).
 
-## Part D: restart the agent (Mac, only after B and C)
+**B3. The laptop's full gate on the final code** (this is the gate that includes the HEIC test; CI does not run it):
 
-1. Open Antigravity on `~/Desktop/Projects/photos-manager` and start a **new conversation**. Make sure the branch is `task/2B` (`git branch --show-current`).
+```
+set REQUIRE_HEIC=1
+pnpm install
+pnpm verify > windows\verify-2B.txt 2>&1
+type windows\verify-2B.txt | more
+git status --short
+```
+
+Expected: no red at the end of the output; near the end the Rust line `test result: ok. ... passed; 0 failed; N ignored`, then the frontend count, then `AGENTS.md` 7,439 characters. `git status --short` prints nothing. **Bring `windows\verify-2B.txt` (the last 60 lines are enough if the file is huge: run `powershell -c "Get-Content windows\verify-2B.txt -Tail 60"`).**
+
+**B4. The 30-run loops** (two timing tests, each 30 times; one command line each; takes several minutes):
+
+```
+del windows\loop-concurrent.txt windows\loop-parallel.txt 2>nul
+for /L %i in (1,1,30) do cargo test --manifest-path src-tauri\Cargo.toml concurrent_requests_for_one_asset_generate_once >> windows\loop-concurrent.txt 2>&1
+for /L %i in (1,1,30) do cargo test --manifest-path src-tauri\Cargo.toml parallel_failing_and_succeeding_decodes_report_their_own_outcome >> windows\loop-parallel.txt 2>&1
+find /c "1 passed" windows\loop-concurrent.txt windows\loop-parallel.txt
+```
+
+Expected: the last command prints `30` after each file name (one `1 passed` line per run, counting only the unit-test binary: if it prints a different number, send me the number and the file). **Bring the two counts.**
+
+## Part C: the manual checks for A2, B, C and D (both machines, about 45 minutes each)
+
+The five new features have never been seen working by anyone. Do these with `pnpm tauri dev` on the **Mac** and on the **laptop** (laptop: after Part B, in the same Command Prompt; the four `set` lines must be active). The generated folders `cat-10k` and `cat-100k` should still be in the app from the last check; the big root is your **Research Project** (62,874 files).
+
+**What must be cold, and how to make it cold (check 1):** the thumbnail cache. Close the app first (Cmd+Q on the Mac; close the window on the laptop). Then **look before you delete** (from Tauri's path rules and the code, not run by me: the cache lives in the app's cache folder, in a `derivatives` subfolder):
+
+Mac:
+
+```bash
+ls ~/Library/Caches/com.narayanwaraich.photosmanager
+du -sh ~/Library/Caches/com.narayanwaraich.photosmanager/derivatives
+```
+
+Laptop:
+
+```
+dir %LOCALAPPDATA%\com.narayanwaraich.photosmanager
+```
+
+Expected: you see a folder named `derivatives` (on the Mac `du` prints a size). **If you see something else, stop and send me what you see.** If it is there, delete only that folder:
+
+Mac: `rm -rf ~/Library/Caches/com.narayanwaraich.photosmanager/derivatives`
+Laptop: `rmdir /s /q %LOCALAPPDATA%\com.narayanwaraich.photosmanager\derivatives`
+
+This is safe: it holds thumbnails only (they are made again on demand), never your photos. The catalogue rows stay and the app regenerates the files.
+
+Start the app (`pnpm tauri dev`) and do the six checks:
+
+1. **Cold fast scroll (A2).** Choose **Research Project** in the tree on the left. Tick **Frame meter** and look at the strip's thumbnail line (it starts with `Queue:` and shows numbers: requested, started, dropped and so on). Drag the scrollbar thumb from the top to the bottom in about 2 seconds, then go back up to the middle and **stop**. Count slowly to five. Do the tile you stopped on and its neighbours show pictures within a few seconds? Wait until nothing is loading, then take a screenshot with the strip visible and write its numbers.
+2. **10,000 and 100,000, again, with the new code** (a short repeat of the last check on the final build): choose `cat-100k`, drag the thumb to the middle and to the end: the total is 100,000, grey squares then pictures. Write whether anything is worse than last time.
+3. **Cache cap (B).** In the dev build, under Library Folders, find the line `Thumbnail cache: ... of 5 GB`. Browse a few thousand tiles (drag through `cat-100k` and Research Project), write the figure. Choose the **50 MB** preset in the drop-down next to it. Wait about half a minute (the cleaning is not instant: it runs after the next thumbnail is made, at most every 10 seconds, and when you change the size). The figure should fall to about 45 MB or less, and tiles should still show (scroll to a place you saw earlier: pictures come back, maybe after a moment). Then choose **5 GB** again. Screenshot at the lowest figure.
+4. **Folder tree (C).** Expand Research Project, then a sub-folder. Do the counts look sensible (a folder's number should be at least the sum of what its sub-folders show)? Click a folder: the grid shows only its photos, including those in folders below it. Click **All photos**. **Then, if you have a USB disk root in the app:** unplug the USB disk: its row should be greyed and say it is not available while offline, and nothing should say deleted or missing. (If you have no USB disk root, write "no USB".)
+5. **Arrow keys (D48).** Click once on empty space above the grid, press Tab until a photo has the focus ring (one Tab press into the grid, not many). Use all four arrows, Home, End; the ring should move and the page should scroll to keep it visible. Press Enter: the viewer opens. Press Esc: you return to the same tile. Press Tab once: focus should leave the grid.
+6. **RAW (D).** On the Mac: copy your DNG files first so the originals are never touched: `cp -R ~/Desktop/pm-raw-sample ~/pm-raw-copy`. Add `~/pm-raw-copy` as a library folder (picker: Cmd+Shift+G), Scan, find the three DNG photos (select the folder in the tree). Look at the tile, then open the viewer: upright, not red, not blank. Write what you see (including whether the picture is sharp or blocky). On the laptop: only if you have a RAW file there; copy it into a new folder `C:\pm-raw-copy` first (never add the original folder), add and scan it. If there is no RAW file on the laptop, write "no RAW".
+
+**Memory:** with `cat-100k` chosen and the thumb in the middle, read the same lines as last time (Mac: four lines in Activity Monitor; laptop: the whole group in Task Manager; name the column).
+
+Answer sheet (copy it into a text file, fill it in, with "Mac" or "laptop" at the top; screenshots `c36-1`, `c36-3`, `c36-4` per machine):
+
+```
+Q1 pictures at the stopping place within 5 s (yes/no, seconds):
+Q1 strip numbers after settling (requested / started / completed / dropped / failed / queued max):
+Q2 anything worse than last time at 100k:
+Q3 cache figure before / after the 50 MB preset / tiles still show (yes/no):
+Q4 tree counts look right (yes/no), folder click filters (yes/no), offline row text:
+Q5 Tab enters once and leaves once (yes/no), arrows/Home/End/Enter/Esc work (yes/no):
+Q6 RAW tile and viewer (upright? sharp? red?):
+Memory (lines, column):
+Anything else wrong or odd:
+```
+
+**If Q1 shows pictures that never appear, Q3 shows a figure that does not fall, Q5 shows a focus that gets lost, or anything freezes,** write exactly what happened and when: that goes to the agent too.
+
+## Part D: the "Changes detected" text (optional, about 15 minutes, Mac)
+
+After a first scan, your sheets show the card text `Changes detected ...` on both machines (Mac 2 to 5 s after the scan; the laptop sheet says "immediately", but its screenshot shows the text 37 minutes after the scan: these are not the same observation). I do not know the cause. Two candidates: the scan or the thumbnail making itself looks like a change to the watcher, or events from the scan arrive after the scan clears the mark. This control tells the two apart (risk 100). **It is not part of TASK-2B and the agent will not touch it.** Skip it if you are tired.
+
+```bash
+cd ~/Desktop/Projects/photos-manager
+PHOTOS_DEV_HOMEBREW=1 PM_BENCH_DIR=$HOME/pm-bench/ctl-a PM_BENCH_COUNT=300 cargo test --manifest-path src-tauri/Cargo.toml --release bench_generate_catalogue_files -- --ignored --nocapture
+PHOTOS_DEV_HOMEBREW=1 PM_BENCH_DIR=$HOME/pm-bench/ctl-b PM_BENCH_COUNT=300 cargo test --manifest-path src-tauri/Cargo.toml --release bench_generate_catalogue_files -- --ignored --nocapture
+pnpm tauri dev
+```
+
+In the app: add `ctl-a` and Scan it. **While it scans and afterwards, keep the tree on `cat-10k`** (so ctl-a's pictures are never shown). Write the clock time the scan finished (the card shows it) and then watch the card for 3 minutes without touching anything: does `Changes detected` appear, and at what clock time? Then add `ctl-b`, Scan it, **choose `ctl-b` in the tree** (so its 300 thumbnails are made) and watch for 3 minutes the same way. Answer: `ctl-a: appeared yes/no, at ...; ctl-b: appeared yes/no, at ...`. Quit with Cmd+Q and remove `ctl-a` and `ctl-b` from the app (keep `cat-10k` and `cat-100k`).
+
+## Part E: restart the agent (Mac, only after B and C)
+
+1. Open Antigravity on `~/Desktop/Projects/photos-manager` and start a **new conversation**. Check the branch: `git branch --show-current` must print `task/2B`.
 2. Model **Gemini 4 Hydrogen**, effort **High**.
-3. Paste exactly this, replacing the line in angle brackets with what you wrote under "Anything else wrong or odd" and "M4" in the Mac answer sheet (write `none` if there was nothing):
+3. Paste exactly this, replacing the line in angle brackets with what you wrote under "Anything else wrong or odd" and Q1 to Q6 where something was wrong, on **both** machines (write `none` if there was nothing):
 
 ```
-Read AGENTS.md, tasks/TASK-2B-scale-queue-cache-tree-raw.md, tasks/TASK-2B-amendment-35.md, reports/REPORT-2B.md and reports/REVIEW-2B-35.md.
-Continue TASK-2B on the existing branch task/2B (do not create a branch). Commit 1 (A1) is accepted provisionally. Do commits 2 to 5 (A2, B, C, D) in the task's order, each green and pushed before the next. The amendment changes the limits, the benchmark input and one slow test: it wins where it disagrees with the task.
+Read AGENTS.md, tasks/TASK-2B-scale-queue-cache-tree-raw.md, tasks/TASK-2B-amendment-35.md, tasks/TASK-2B-amendment-36.md, reports/REPORT-2B.md, reports/REVIEW-2B-35.md and reports/REVIEW-2B-36.md.
+Continue TASK-2B on the existing branch task/2B (do not create a branch). Do the parts A, B and C of tasks/TASK-2B-amendment-36.md in that order, one commit per part, and start each commit only after CI is green on both OSes for the previous one. The amendment wins where it disagrees with the task. Do not start any other task.
 Effort setting (set by the owner in the picker): high.
-Do not start any other task. When finished (or stopped at a green commit), rewrite reports/REPORT-2B.md so that it covers all commits, and stop.
+When finished, rewrite reports/REPORT-2B.md so that it covers the whole task, and stop.
 
-The owner's A1 manual check on the Mac found: <paste here, or "none">
-
-The owner's DNG files for the probe in theme D are in ~/Desktop/pm-raw-sample/ (three files). Use them only as section 5 of the amendment says.
+The owner's manual checks of A2 to D found: <paste here, or "none">
+The laptop's list numbers are quoted in reports/REVIEW-2B-36.md (F1); the owner brings the other laptop runs to the orchestrator, not to you.
 ```
 
 4. **Questions box rule:** if Antigravity asks you something you do not fully understand, copy it into a chat with me before you answer.
-5. It will take hours. You can see progress any time with `gh run list --branch task/2B --limit 8`.
-6. When it says it is done (or stopped at a green commit), run on the Mac:
+5. The amendment is small (about 400 lines of code and tests plus the report); expect one to two hours. Watch progress with `gh run list --branch task/2B --limit 8`.
+6. When it says it is done, run on the Mac:
 
 ```bash
 cd ~/Desktop/Projects/photos-manager
@@ -175,17 +229,17 @@ pnpm install
 pnpm verify
 git status --short
 git log --oneline -10
-gh run list --branch task/2B --limit 8
+gh run list --branch task/2B --limit 8 --json databaseId,conclusion,displayTitle,headSha
 ```
 
-Keep the last 30 lines of the `pnpm verify` output, the `git log` lines and the `gh run list` output. Do not do the final manual check yet: I will give you the exact commands (cold cache, the thumbnail benchmark on both machines, the RAW probe, the folder tree).
+Keep the last 30 lines of the `pnpm verify` output, the `git log` lines and the `gh run list` output.
 
-## Part E: the next session
+## Part F: the next session
 
-If B or C showed a problem, open a new session in this Project titled **"TASK-2B A1 check"** and bring the answer sheets, the two `BENCH generated` lines per machine, `windows\bench-2B-lists.txt`, the screenshots and the Part A `git log` output. Otherwise, after Part D step 6, open **"TASK-2B review (final)"** and bring: `reports/REPORT-2B.md`, the Part D outputs, `windows\bench-2B-lists.txt` and both answer sheets (if you did not send them already), any Antigravity questions with your answers. The review will be in two sessions if the code is above about 5,000 lines (code first, then tests and report); I will say so at the start.
+Open a new session in this Project titled **"TASK-2B check results"** and bring, **before** you restart the agent if anything in B or C is red or odd: the answer sheets for both machines, the screenshots, `windows\bench-2B-lists-quiet.txt`, `windows\bench-2B-folders.txt`, `windows\bench-2B.txt`, `windows\verify-2B.txt` (tail), the two loop counts, the Part A `git log` and `gh run list --json` outputs, and the Part D answer if you did it. If everything is fine you may restart the agent first and bring all of that later; **but the agent's Part A experiment needs the laptop's quiet list numbers, so send them to me before the final review** (the review will be named **"TASK-2B review (round 2)"**). After the agent finishes, I will give you the laptop commands for the Part A variants (they are produced by the agent's report and checked by me), and then the merge commands.
 
 **Reminder:** the read-only token behind `DEPS_TOKEN` expires on **2027-02-07**. Renew it in January 2027, or every CI run goes red on purpose.
 
-## Concept of the day (lesson 22): why jumping costs more than walking
+## Concept of the day (lesson 23): a limit is only as good as the machine it was measured on
 
-Read `docs/LEARNING-lesson22-35.md` after Part A (5 minutes, nothing to run). It explains the four numbers behind the stop (0.4 ms, 1.0 ms, 137.8 ms and 103.1 ms for the same 200 photos) and why a limit needs a reason written next to it.
+Read `docs/LEARNING-lesson23-36.md` after Part A (5 minutes, nothing to run). It puts the Mac's and the laptop's numbers side by side and explains why counting is expensive and where the laptop loses time.
