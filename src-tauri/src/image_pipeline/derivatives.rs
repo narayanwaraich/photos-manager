@@ -3005,7 +3005,7 @@ mod tests {
         let root_path = temp.path().join("root");
         std::fs::create_dir_all(&root_path).expect("root dir");
         let root_id = crate::domain::RootId::from(crate::domain::new_id());
-        let root_bytes = root_path.to_string_lossy().as_bytes().to_vec();
+        let root_bytes = crate::filesystem::native_to_blob(&root_path);
         sqlx::query(
             "INSERT INTO library_roots (
                id, label, path_display, path_native, status,
@@ -3040,6 +3040,7 @@ mod tests {
             name: &str,
             key: &[u8],
         ) {
+            let rel_native = crate::filesystem::native_to_blob(Path::new(name));
             sqlx::query(
                 "INSERT INTO files (
                    id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
@@ -3050,7 +3051,7 @@ mod tests {
             .bind(rid)
             .bind(name)
             .bind(name)
-            .bind(key)
+            .bind(&rel_native)
             .bind(key)
             .execute(&mut **tx)
             .await
@@ -3270,7 +3271,7 @@ mod tests {
         let root_path = temp.path().join("root");
         std::fs::create_dir_all(&root_path).expect("create root_path");
         let root_id = RootId::from(crate::domain::new_id());
-        let root_bytes = root_path.to_string_lossy().as_bytes().to_vec();
+        let root_bytes = crate::filesystem::native_to_blob(&root_path);
 
         sqlx::query(
             "INSERT INTO library_roots (
@@ -3303,6 +3304,7 @@ mod tests {
             let fid = crate::domain::new_id();
             let aid = AssetId::from(crate::domain::new_id());
             let key = name.as_bytes();
+            let rel_native = crate::filesystem::native_to_blob(Path::new(&name));
             sqlx::query(
                 "INSERT INTO files (
                    id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
@@ -3313,7 +3315,7 @@ mod tests {
             .bind(root_id.as_str())
             .bind(&name)
             .bind(&name)
-            .bind(key)
+            .bind(&rel_native)
             .bind(key)
             .execute(&mut *tx)
             .await
