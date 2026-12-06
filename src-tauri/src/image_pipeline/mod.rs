@@ -38,6 +38,8 @@ pub enum DerivativeGenError {
 pub enum DerivativeKind {
     ThumbGrid,
     Preview,
+    /// Internal-only cached JPEG extracted from a Tier 1 RAW file; never served over `asset-thumb`.
+    RawPreview,
 }
 
 impl DerivativeKind {
@@ -45,20 +47,28 @@ impl DerivativeKind {
         match self {
             Self::ThumbGrid => "thumb_grid",
             Self::Preview => "preview",
+            Self::RawPreview => "raw_preview",
+        }
+    }
+
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::RawPreview => "jpg",
+            Self::ThumbGrid | Self::Preview => "webp",
         }
     }
 
     pub fn max_edge(&self) -> u32 {
         match self {
             Self::ThumbGrid => 256,
-            Self::Preview => 2048,
+            Self::Preview | Self::RawPreview => 2048,
         }
     }
 
     pub fn quality(&self) -> i32 {
         match self {
             Self::ThumbGrid => 80,
-            Self::Preview => 85,
+            Self::Preview | Self::RawPreview => 85,
         }
     }
 
@@ -85,6 +95,26 @@ impl FromStr for DerivativeKind {
             "preview" => Ok(Self::Preview),
             _ => Err(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn raw_preview_kind_is_internal_only_and_rejected_by_url_parser() {
+        assert_eq!(DerivativeKind::RawPreview.as_str(), "raw_preview");
+        assert_eq!(DerivativeKind::RawPreview.extension(), "jpg");
+        assert!(DerivativeKind::from_str("raw_preview").is_err());
+        assert_eq!(
+            DerivativeKind::from_str("thumb_grid"),
+            Ok(DerivativeKind::ThumbGrid)
+        );
+        assert_eq!(
+            DerivativeKind::from_str("preview"),
+            Ok(DerivativeKind::Preview)
+        );
     }
 }
 

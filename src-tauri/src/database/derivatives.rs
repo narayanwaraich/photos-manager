@@ -11,6 +11,7 @@ use crate::domain::{AssetId, AssetStatus, CatalogueError, FileStatus, RootStatus
 pub struct AssetDerivativeSource {
     pub asset_id: AssetId,
     pub asset_status: AssetStatus,
+    pub file_extension: String,
     pub file_status: FileStatus,
     pub file_size_bytes: i64,
     pub file_modified_at_ms: i64,
@@ -282,6 +283,7 @@ pub async fn get_asset_for_derivative(
 ) -> Result<Option<AssetDerivativeSource>, CatalogueError> {
     let row: Option<SqliteRow> = sqlx::query(
         "SELECT a.id AS asset_id, a.status AS asset_status,
+                f.extension AS file_extension,
                 f.status AS file_status, f.size_bytes AS file_size_bytes,
                 f.modified_at_ms AS file_modified_at_ms, f.file_identity AS file_identity,
                 f.rel_path_native AS file_rel_path_native,
@@ -316,6 +318,7 @@ pub async fn get_asset_for_derivative(
     Ok(Some(AssetDerivativeSource {
         asset_id: AssetId::from(asset_id_str),
         asset_status,
+        file_extension: r.try_get("file_extension")?,
         file_status,
         file_size_bytes: r.try_get("file_size_bytes")?,
         file_modified_at_ms: r.try_get("file_modified_at_ms")?,

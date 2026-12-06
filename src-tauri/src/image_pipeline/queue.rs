@@ -144,7 +144,9 @@ impl GenerationQueue {
     /// Computes a sortable priority tuple `(tier, position, reverse_arrival)` where smaller wins.
     fn rank(&self, entry: &QueuedEntry) -> (u8, usize, std::cmp::Reverse<u64>) {
         match entry.key.1 {
-            DerivativeKind::Preview => (0, 0, std::cmp::Reverse(entry.arrival)),
+            DerivativeKind::Preview | DerivativeKind::RawPreview => {
+                (0, 0, std::cmp::Reverse(entry.arrival))
+            }
             DerivativeKind::ThumbGrid => match self.wanted_positions.get(&entry.key.0) {
                 Some(&pos) => (2, pos, std::cmp::Reverse(entry.arrival)),
                 None => (1, 0, std::cmp::Reverse(entry.arrival)),

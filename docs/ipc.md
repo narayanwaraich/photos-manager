@@ -154,8 +154,13 @@ Tagged discriminated union on the `kind` field:
   - Last-use timestamps are batched in memory and flushed in one transaction at most every 30 s, before eviction, and on clean exit.
   - Eviction removes least recently used derivatives (`last_used_at_ms`, `id`) down to 90% of cap, skipping rows used in the last 60 s and keys in flight, deleting the file first and then the DB row (never touching paths outside `<cache_dir>/derivatives/`). Evicting a thumbnail of an on-screen tile simply causes it to be regenerated on the next request.
 
-### Honest Limits (TASK-2A / TASK-2B A1–C)
+- **RAW Tier 1 embedded preview extraction (TASK-2B D u–z):**
+  - RAW extensions (`dng`, `cr2`, `cr3`, `nef`, `arw`, `raf`, `orf`, `rw2`) extract an embedded JPEG preview via ExifTool (`-b -m`, paths via stdin `-@ -`, concurrency semaphore = 2) in order `JpgFromRaw` -> `PreviewImage` -> `OtherImage` (never `ThumbnailImage`), verified `>= 4096` bytes with `FF D8` JPEG header and `<= 64 MB`.
+  - Cached internally under `derivatives/raw_preview/<first2>/<asset_id>.jpg` (`raw_preview` is never accepted or served by `asset-thumb` URLs, which return `404`), guarded per-asset so `thumb_grid` and `preview` share one extraction and `raw_preview` participates in fingerprint freshness and LRU eviction.
+  - Missing preview marks `assets.status = 'error'` and returns `404`; ExifTool timeouts or missing executable return `503` without marking `error`. Thumbnailing relies on the extracted JPEG preview's own EXIF orientation (`no_rotate: false`).
+
+### Honest Limits (TASK-2A / TASK-2B A1–D)
 
 - **No background pre-generation job:** Thumbnails are generated only when requested by the grid or viewer; there is still no background pre-generation job.
 - **First view speed:** The first view of a large uncached folder generates visible tiles on demand; subsequent views serve directly from cache.
-- **UI scope:** Offset windowing, priority wanted sets, cache cap eviction, folder tree navigation, and roving-tabindex grid arrow keys are active; RAW Tier 1 previews follow in Commit 5.
+- **RAW scope:** Tier 1 RAW uses the embedded JPEG preview only (`NoPreview` fails with `error` + `404` without falling back to full demosaicing).

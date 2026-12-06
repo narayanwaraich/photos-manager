@@ -1,13 +1,18 @@
 use serde::{Deserialize, Serialize};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_OUTPUT_BYTES: usize = 512 * 1024; // 512 KiB stdout cap
+const MAX_OUTPUT_BYTES: usize = 512 * 1024; // 512 KiB JSON stdout cap
 const MAX_STDERR_BYTES: usize = 64 * 1024; // 64 KiB stderr buffer cap
+pub const RAW_PREVIEW_TAGS: [&str; 3] = ["JpgFromRaw", "PreviewImage", "OtherImage"];
+pub const MAX_RAW_PREVIEW_BYTES: usize = 64 * 1024 * 1024; // 64 MiB preview cap
+pub const MIN_RAW_PREVIEW_BYTES: usize = 4096;
 
 /// Process-wide concurrency limit for spawned ExifTool processes (TASK-1G decision h).
 /// `tokio::sync::Semaphore::acquire()` is cancel-safe: dropping a waiting future consumes no permit.
@@ -34,6 +39,84 @@ pub fn exiftool_args_for_os(is_windows: bool) -> Vec<&'static str> {
     args.push("-@");
     args.push("-");
     args
+}
+
+/// Builds fixed ExifTool binary extraction args for one preview tag on stdin (`-@ -`).
+/// Never includes `ThumbnailImage` and never passes paths in CLI args (TASK-2B D u/v).
+pub fn raw_preview_args_for_os(is_windows: bool, tag_flag: &'static str) -> Vec<&'static str> {
+    let mut args = vec![
+        "-b",
+        "-m",
+        "-charset",
+        "utf8",
+        "-charset",
+        "filename=utf8",
+        tag_flag,
+    ];
+    if is_windows {
+        args.push("-api");
+        args.push("WindowsLongPath=1");
+    }
+    args.push("-@");
+    args.push("-");
+    args
+}
+
+/// Validates minimum size and JPEG SOI marker (`0xFF 0xD8`) before writing to cache.
+pub fn looks_like_jpeg(bytes: &[u8]) -> bool {
+    bytes.len() >= MIN_RAW_PREVIEW_BYTES && bytes.starts_with(&[0xFF, 0xD8])
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum RawPreviewError {
+    #[error("No embedded JPEG preview found in RAW file")]
+    NoPreview,
+    #[error("Embedded RAW preview exceeded 64 MB cap")]
+    TooLarge,
+    #[error("RAW preview extraction timed out")]
+    Timeout,
+    #[error("ExifTool executable is unavailable")]
+    ExifToolUnavailable,
+    #[error("RAW preview extraction failed")]
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedRawPreview {
+    pub tag: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Abstract seam for extracting an embedded JPEG preview from a RAW image (TASK-2B D).
+pub trait RawPreviewExtractor: Send + Sync {
+    fn extract_raw_preview<'a>(
+        &'a self,
+        file_path: &'a Path,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<ExtractedRawPreview, RawPreviewError>> + Send + 'a>>;
+}
+
+/// Default `RawPreviewExtractor` resolving ExifTool via `ExifToolAdapter::new()`.
+pub struct SystemRawPreviewExtractor;
+
+impl RawPreviewExtractor for SystemRawPreviewExtractor {
+    fn extract_raw_preview<'a>(
+        &'a self,
+        file_path: &'a Path,
+        timeout: Duration,
+    ) -> Pin<Box<dyn Future<Output = Result<ExtractedRawPreview, RawPreviewError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            let adapter = match ExifToolAdapter::new() {
+                Ok(a) => a,
+                Err(MetadataError::ExecutableNotFound) => {
+                    return Err(RawPreviewError::ExifToolUnavailable)
+                }
+                Err(_) => return Err(RawPreviewError::Failed),
+            };
+            adapter.extract_raw_preview(file_path, timeout).await
+        })
+    }
 }
 
 /// Builds the fixed ExifTool argument vector for the current OS.
@@ -154,6 +237,85 @@ impl ExifToolAdapter {
         file_path: &Path,
         timeout_duration: Option<Duration>,
     ) -> Result<NormalizedMetadata, MetadataError> {
+        let timeout = timeout_duration.unwrap_or(DEFAULT_TIMEOUT);
+        let (status, stdout_bytes, stderr_bytes) = self
+            .run_exiftool_command(&exiftool_args(), file_path, timeout, MAX_OUTPUT_BYTES)
+            .await?;
+
+        if !status.success() && stdout_bytes.is_empty() {
+            if !stderr_bytes.is_empty() {
+                // Keep stderr text inside adapter logs only; never expose in MetadataError Display.
+                let err_preview = String::from_utf8_lossy(&stderr_bytes);
+                eprintln!(
+                    "exiftool execution failed (status={:?}): {}",
+                    status.code(),
+                    err_preview.trim()
+                );
+            }
+            return Err(MetadataError::ExecutionFailed {
+                code: status.code(),
+            });
+        }
+
+        self.parse_json_output(&stdout_bytes)
+    }
+
+    /// Extracts the first valid embedded JPEG preview in tag priority order:
+    /// `JpgFromRaw` -> `PreviewImage` -> `OtherImage` (never `ThumbnailImage`).
+    pub async fn extract_raw_preview(
+        &self,
+        file_path: &Path,
+        timeout: Duration,
+    ) -> Result<ExtractedRawPreview, RawPreviewError> {
+        let deadline = tokio::time::Instant::now() + timeout;
+
+        for (tag_flag, tag_name) in [
+            ("-JpgFromRaw", "JpgFromRaw"),
+            ("-PreviewImage", "PreviewImage"),
+            ("-OtherImage", "OtherImage"),
+        ] {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Err(RawPreviewError::Timeout);
+            }
+
+            let args = raw_preview_args_for_os(cfg!(windows), tag_flag);
+            match self
+                .run_exiftool_command(&args, file_path, remaining, MAX_RAW_PREVIEW_BYTES)
+                .await
+            {
+                Ok((_status, stdout_bytes, _stderr)) => {
+                    if looks_like_jpeg(&stdout_bytes) {
+                        return Ok(ExtractedRawPreview {
+                            tag: tag_name.to_string(),
+                            bytes: stdout_bytes,
+                        });
+                    }
+                }
+                Err(MetadataError::ExecutableNotFound) => {
+                    return Err(RawPreviewError::ExifToolUnavailable);
+                }
+                Err(MetadataError::Io(std::io::ErrorKind::NotFound)) => {
+                    return Err(RawPreviewError::ExifToolUnavailable);
+                }
+                Err(MetadataError::Timeout(_)) => return Err(RawPreviewError::Timeout),
+                Err(MetadataError::OutputSizeExceeded(_)) => {
+                    return Err(RawPreviewError::TooLarge);
+                }
+                Err(_) => return Err(RawPreviewError::Failed),
+            }
+        }
+
+        Err(RawPreviewError::NoPreview)
+    }
+
+    async fn run_exiftool_command(
+        &self,
+        args: &[&str],
+        file_path: &Path,
+        timeout: Duration,
+        max_stdout_bytes: usize,
+    ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), MetadataError> {
         if !file_path.is_absolute() {
             return Err(MetadataError::NonAbsolutePath);
         }
@@ -161,8 +323,6 @@ impl ExifToolAdapter {
         if !file_path.exists() {
             return Err(MetadataError::FileNotFound);
         }
-
-        let timeout = timeout_duration.unwrap_or(DEFAULT_TIMEOUT);
 
         // Acquire process-wide concurrency permit before spawning (cancel-safe).
         let _permit = EXIFTOOL_SEMAPHORE
@@ -173,7 +333,7 @@ impl ExifToolAdapter {
         // Invoked directly without any shell wrapper (no sh, bash, cmd, powershell).
         // Paths travel over stdin via `-@ -` to avoid Windows CLI encoding limits.
         let mut child = Command::new(&self.executable_path)
-            .args(exiftool_args())
+            .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -228,8 +388,8 @@ impl ExifToolAdapter {
                     if bytes_read == 0 {
                         break;
                     }
-                    if buffer.len() + bytes_read > MAX_OUTPUT_BYTES {
-                        return Err(MetadataError::OutputSizeExceeded(MAX_OUTPUT_BYTES));
+                    if buffer.len() + bytes_read > max_stdout_bytes {
+                        return Err(MetadataError::OutputSizeExceeded(max_stdout_bytes));
                     }
                     buffer.extend_from_slice(&chunk[..bytes_read]);
                 }
@@ -265,37 +425,19 @@ impl ExifToolAdapter {
             ))
         };
 
-        let output_bytes = match tokio::time::timeout(timeout, io_and_wait).await {
-            Ok(Ok((status, stdout_bytes, stderr_bytes))) => {
-                if !status.success() && stdout_bytes.is_empty() {
-                    if !stderr_bytes.is_empty() {
-                        // Keep stderr text inside adapter logs only; never expose in MetadataError Display.
-                        let err_preview = String::from_utf8_lossy(&stderr_bytes);
-                        eprintln!(
-                            "exiftool execution failed (status={:?}): {}",
-                            status.code(),
-                            err_preview.trim()
-                        );
-                    }
-                    return Err(MetadataError::ExecutionFailed {
-                        code: status.code(),
-                    });
-                }
-                stdout_bytes
-            }
+        match tokio::time::timeout(timeout, io_and_wait).await {
+            Ok(Ok(result)) => Ok(result),
             Ok(Err(e)) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                return Err(e);
+                Err(e)
             }
             Err(_) => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                return Err(MetadataError::Timeout(timeout));
+                Err(MetadataError::Timeout(timeout))
             }
-        };
-
-        self.parse_json_output(&output_bytes)
+        }
     }
 
     pub fn parse_json_output(
@@ -1138,5 +1280,47 @@ fn main() {{
             .expect("Metadata extraction for long path (>260 chars) should succeed");
 
         assert_eq!(meta.orientation, Some(6));
+    }
+
+    #[test]
+    fn raw_preview_args_never_request_thumbnail_image_and_use_stdin_path() {
+        for flag in ["-JpgFromRaw", "-PreviewImage", "-OtherImage"] {
+            let args = raw_preview_args_for_os(false, flag);
+            assert!(args.contains(&"-b"));
+            assert!(args.contains(&"-m"));
+            assert!(args.contains(&flag));
+            assert!(!args.contains(&"-ThumbnailImage"));
+            assert_eq!(&args[args.len() - 2..], &["-@", "-"]);
+        }
+        let win_args = raw_preview_args_for_os(true, "-JpgFromRaw");
+        assert!(win_args.contains(&"WindowsLongPath=1"));
+    }
+
+    #[test]
+    fn looks_like_jpeg_checks_header_and_min_size() {
+        let mut valid = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        valid.resize(MIN_RAW_PREVIEW_BYTES, 0);
+        assert!(looks_like_jpeg(&valid));
+
+        let mut too_small = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        too_small.resize(MIN_RAW_PREVIEW_BYTES - 1, 0);
+        assert!(!looks_like_jpeg(&too_small));
+
+        let mut bad_magic = vec![0x89u8, b'P', b'N', b'G'];
+        bad_magic.resize(MIN_RAW_PREVIEW_BYTES, 0);
+        assert!(!looks_like_jpeg(&bad_magic));
+    }
+
+    #[tokio::test]
+    async fn raw_preview_no_preview_on_non_image_dng() {
+        let adapter = ExifToolAdapter::new().expect("ExifTool must be available");
+        let temp = tempdir().expect("tempdir");
+        let bad_dng = temp.path().join("x.dng");
+        std::fs::copy(fixtures_dir().join("not_an_image.txt"), &bad_dng).expect("copy");
+        let err = adapter
+            .extract_raw_preview(&bad_dng, Duration::from_secs(10))
+            .await
+            .expect_err("non-image .dng must fail with NoPreview");
+        assert_eq!(err, RawPreviewError::NoPreview);
     }
 }

@@ -8,8 +8,8 @@ pub mod walk;
 mod tests;
 
 pub use classify::{
-    classify, is_always_skipped_name, is_skipped_package_dir, should_skip_event_path,
-    should_skip_path, Class,
+    classify, is_always_skipped_name, is_raw_extension, is_skipped_package_dir,
+    should_skip_event_path, should_skip_path, Class,
 };
 pub use error::ScanError;
 pub use guard::ScanGuard;

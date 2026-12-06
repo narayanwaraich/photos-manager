@@ -19,6 +19,11 @@ use crate::image_pipeline::queue::GenerationQueue;
 use crate::image_pipeline::{
     DerivativeGenError, DerivativeKind, ImageProcessor, ThumbnailGenOptions, PROCESSOR_VERSION,
 };
+use crate::metadata::{
+    looks_like_jpeg, RawPreviewError, RawPreviewExtractor, SystemRawPreviewExtractor,
+    MAX_RAW_PREVIEW_BYTES,
+};
+use crate::scanner::is_raw_extension;
 
 // Shipped worker count from A2(k) benchmark on 2-6 MB JPEGs (V1: 1w=37.55/s, 2w=74.48/s, 4w=133.89/s;
 // smallest count >= 90% of best 133.89/s is 4).
@@ -65,7 +70,13 @@ pub fn build_source_fingerprint(
 pub fn cache_relative_path(asset_id: &AssetId, kind: DerivativeKind) -> String {
     let id_str = asset_id.as_str();
     let prefix = &id_str[..2];
-    format!("derivatives/{}/{}/{}.webp", kind.as_str(), prefix, id_str)
+    format!(
+        "derivatives/{}/{}/{}.{}",
+        kind.as_str(),
+        prefix,
+        id_str,
+        kind.extension()
+    )
 }
 
 /// Joins a `/` relative cache path onto `cache_dir` cleanly on both macOS and Windows.
@@ -218,6 +229,7 @@ struct PendingJob {
     abs_path: PathBuf,
     rel_path: String,
     fingerprint: String,
+    file_extension: String,
 }
 
 struct SchedulerState {
@@ -248,6 +260,8 @@ struct SchedulerShared {
     pool: SqlitePool,
     cache_dir: PathBuf,
     processor: Arc<dyn ImageProcessor>,
+    raw_extractor: Arc<dyn RawPreviewExtractor>,
+    raw_extract_locks: Mutex<HashMap<AssetId, Arc<tokio::sync::Mutex<()>>>>,
     state: Mutex<SchedulerState>,
     eviction_lock: tokio::sync::Mutex<()>,
     generation_timeout: Duration,
@@ -305,10 +319,32 @@ impl DerivativeService {
         processor_version: i64,
         max_workers: usize,
     ) -> Self {
+        Self::new_with_extractors(
+            pool,
+            cache_dir,
+            processor,
+            Arc::new(SystemRawPreviewExtractor),
+            generation_timeout,
+            processor_version,
+            max_workers,
+        )
+    }
+
+    pub fn new_with_extractors(
+        pool: SqlitePool,
+        cache_dir: PathBuf,
+        processor: Arc<dyn ImageProcessor>,
+        raw_extractor: Arc<dyn RawPreviewExtractor>,
+        generation_timeout: Duration,
+        processor_version: i64,
+        max_workers: usize,
+    ) -> Self {
         let shared = Arc::new(SchedulerShared {
             pool: pool.clone(),
             cache_dir: cache_dir.clone(),
             processor,
+            raw_extractor,
+            raw_extract_locks: Mutex::new(HashMap::new()),
             state: Mutex::new(SchedulerState {
                 queue: GenerationQueue::new(),
                 pending: HashMap::new(),
@@ -385,21 +421,26 @@ impl DerivativeService {
             .test_crash_after_first_eviction_step
             .store(crash, std::sync::atomic::Ordering::SeqCst);
     }
+}
 
+fn record_touch_shared(shared: &SchedulerShared, derivative_id: &str, ts_ms: i64) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let entry = state
+        .pending_touches
+        .entry(derivative_id.to_string())
+        .or_insert(ts_ms);
+    if ts_ms > *entry {
+        *entry = ts_ms;
+    }
+}
+
+impl DerivativeService {
     /// Records a cache-hit last-use timestamp in memory (never writes SQLite per serve).
     pub fn record_touch(&self, derivative_id: &str, ts_ms: i64) {
-        let mut state = self
-            .shared
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let entry = state
-            .pending_touches
-            .entry(derivative_id.to_string())
-            .or_insert(ts_ms);
-        if ts_ms > *entry {
-            *entry = ts_ms;
-        }
+        record_touch_shared(&self.shared, derivative_id, ts_ms);
     }
 
     /// Flushes dirty in-memory `last_used_at_ms` touches in one SQLite transaction.
@@ -671,6 +712,7 @@ impl DerivativeService {
                         abs_path,
                         rel_path,
                         fingerprint,
+                        file_extension: src.file_extension,
                     },
                 );
                 state.queue.enqueue(key.clone());
@@ -823,6 +865,158 @@ async fn run_dispatched_job(
     }
 }
 
+async fn mark_asset_error_if_openable(
+    shared: &Arc<SchedulerShared>,
+    asset_id: &AssetId,
+    orig_path: &Path,
+) {
+    let orig_for_recheck = orig_path.to_path_buf();
+    let still_openable =
+        tokio::task::spawn_blocking(move || std::fs::File::open(&orig_for_recheck).is_ok())
+            .await
+            .unwrap_or(false);
+
+    if still_openable {
+        if let Ok(mut conn) = shared.pool.acquire().await {
+            let still_active = matches!(
+                get_asset_for_derivative(&mut conn, asset_id).await,
+                Ok(Some(src))
+                    if src.root_status == RootStatus::Active
+                        && src.file_status != FileStatus::Inaccessible
+                        && src.file_status != FileStatus::Missing
+            );
+            if still_active {
+                let ts = now_ms().unwrap_or(0);
+                let _ = mark_asset_error(&mut conn, asset_id, ts).await;
+            }
+        }
+    }
+}
+
+fn write_bytes_atomic(abs_path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    let parent = abs_path
+        .parent()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing parent"))?;
+    std::fs::create_dir_all(parent)?;
+    let tmp_path = parent.join(format!(".tmp-{}.jpg", uuid::Uuid::now_v7()));
+    struct TmpCleanup<'a>(&'a Path);
+    impl Drop for TmpCleanup<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let cleanup = TmpCleanup(&tmp_path);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp_path, abs_path)?;
+    std::mem::forget(cleanup);
+    Ok(())
+}
+
+async fn ensure_raw_preview_cached(
+    shared: &Arc<SchedulerShared>,
+    asset_id: &AssetId,
+    orig_path: &Path,
+    fingerprint: &str,
+    deadline: tokio::time::Instant,
+) -> Result<PathBuf, RawPreviewError> {
+    let lock = {
+        let mut map = shared
+            .raw_extract_locks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            map.entry(asset_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    };
+    let _guard = lock.lock().await;
+
+    let rel_raw = cache_relative_path(asset_id, DerivativeKind::RawPreview);
+    let abs_raw = resolve_cache_path(&shared.cache_dir, &rel_raw);
+
+    let existing_row = if let Ok(mut conn) = shared.pool.acquire().await {
+        get_derivative(&mut conn, asset_id, DerivativeKind::RawPreview.as_str())
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+
+    if let Some(row) = existing_row {
+        if row.source_fingerprint == fingerprint
+            && row.processor_version == shared.processor_version
+        {
+            let check_path = abs_raw.clone();
+            let valid_on_disk = tokio::task::spawn_blocking(move || {
+                std::fs::read(&check_path)
+                    .ok()
+                    .is_some_and(|b| looks_like_jpeg(&b))
+            })
+            .await
+            .unwrap_or(false);
+            if valid_on_disk {
+                record_touch_shared(shared, &row.id, now_ms().unwrap_or(0));
+                return Ok(abs_raw);
+            }
+        }
+    }
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(RawPreviewError::Timeout);
+    }
+
+    let extracted = shared
+        .raw_extractor
+        .extract_raw_preview(orig_path, remaining)
+        .await?;
+
+    if extracted.bytes.len() > MAX_RAW_PREVIEW_BYTES {
+        return Err(RawPreviewError::TooLarge);
+    }
+    if !looks_like_jpeg(&extracted.bytes) {
+        return Err(RawPreviewError::NoPreview);
+    }
+
+    let bytes_len = extracted.bytes.len();
+    let write_path = abs_raw.clone();
+    let bytes_to_write = extracted.bytes;
+    let write_res =
+        tokio::task::spawn_blocking(move || write_bytes_atomic(&write_path, &bytes_to_write))
+            .await
+            .map_err(|_| RawPreviewError::Failed)?
+            .map_err(|_| RawPreviewError::Failed);
+    write_res?;
+
+    let ts = now_ms().unwrap_or(0);
+    let row = DerivativeRow {
+        id: crate::domain::new_id(),
+        asset_id: asset_id.clone(),
+        kind: DerivativeKind::RawPreview.as_str().to_string(),
+        cache_relative_path: rel_raw,
+        width: 0,
+        height: 0,
+        source_fingerprint: fingerprint.to_string(),
+        processor_version: shared.processor_version,
+        generated_at_ms: ts,
+        size_bytes: i64::try_from(bytes_len).unwrap_or(i64::MAX),
+        last_used_at_ms: ts,
+    };
+    if let Ok(mut conn) = shared.pool.acquire().await {
+        let _ = upsert_derivative(&mut conn, &row).await;
+    }
+
+    Ok(abs_raw)
+}
+
 async fn execute_generation_job(
     shared: &Arc<SchedulerShared>,
     key: &(AssetId, DerivativeKind),
@@ -833,21 +1027,48 @@ async fn execute_generation_job(
     let kind = key.1;
     let options = kind.options();
     let processor = Arc::clone(&shared.processor);
-    let orig_path_for_blocking = job.orig_path.clone();
+    let deadline = tokio::time::Instant::now() + shared.generation_timeout;
+
+    let decode_input_path = if is_raw_extension(&job.file_extension) {
+        match ensure_raw_preview_cached(
+            shared,
+            asset_id,
+            &job.orig_path,
+            &job.fingerprint,
+            deadline,
+        )
+        .await
+        {
+            Ok(raw_path) => raw_path,
+            Err(RawPreviewError::Timeout | RawPreviewError::ExifToolUnavailable) => {
+                finalize_in_flight(shared, key, &job.tx, false);
+                return Some(Err(ProtocolError::ServiceUnavailable));
+            }
+            Err(RawPreviewError::TooLarge) => {
+                finalize_in_flight(shared, key, &job.tx, false);
+                return Some(Err(ProtocolError::NotFound));
+            }
+            Err(RawPreviewError::NoPreview | RawPreviewError::Failed) => {
+                mark_asset_error_if_openable(shared, asset_id, &job.orig_path).await;
+                finalize_in_flight(shared, key, &job.tx, false);
+                return Some(Err(ProtocolError::NotFound));
+            }
+        }
+    } else {
+        job.orig_path.clone()
+    };
+
     let abs_path_for_blocking = job.abs_path.clone();
 
     // Move `slot_guard` into `spawn_blocking` so on timeout it stays held until the
     // blocking call finishes and immediately frees the worker slot upon return.
     let blocking_handle = tokio::task::spawn_blocking(move || {
         let _held_slot = slot_guard;
-        processor.generate_derivative_atomic(
-            &orig_path_for_blocking,
-            &abs_path_for_blocking,
-            options,
-        )
+        processor.generate_derivative_atomic(&decode_input_path, &abs_path_for_blocking, options)
     });
 
-    let timed = tokio::time::timeout(shared.generation_timeout, blocking_handle).await;
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let timed = tokio::time::timeout(remaining, blocking_handle).await;
 
     let thumb_res = match timed {
         Err(_elapsed) => {
@@ -878,28 +1099,7 @@ async fn execute_generation_job(
                 DerivativeGenError::DecodeFailed => {
                     // R11a / D46a: re-check off-executor that the original is still readable
                     // and the root is still Active before persisting `assets.status = 'error'`.
-                    let orig_for_recheck = job.orig_path.clone();
-                    let still_openable = tokio::task::spawn_blocking(move || {
-                        std::fs::File::open(&orig_for_recheck).is_ok()
-                    })
-                    .await
-                    .unwrap_or(false);
-
-                    if still_openable {
-                        if let Ok(mut conn) = shared.pool.acquire().await {
-                            let still_active = matches!(
-                                get_asset_for_derivative(&mut conn, asset_id).await,
-                                Ok(Some(src))
-                                    if src.root_status == RootStatus::Active
-                                        && src.file_status != FileStatus::Inaccessible
-                                        && src.file_status != FileStatus::Missing
-                            );
-                            if still_active {
-                                let ts = now_ms().unwrap_or(0);
-                                let _ = mark_asset_error(&mut conn, asset_id, ts).await;
-                            }
-                        }
-                    }
+                    mark_asset_error_if_openable(shared, asset_id, &job.orig_path).await;
                 }
                 DerivativeGenError::OriginalUnreadable
                 | DerivativeGenError::TooManyPixels
@@ -1094,6 +1294,18 @@ async fn evict_if_over_cap_shared(
 
             if let Ok(kind) = DerivativeKind::from_str(&cand.kind) {
                 if in_flight_keys.contains(&(cand.asset_id.clone(), kind)) {
+                    continue;
+                }
+            } else if cand.kind == DerivativeKind::RawPreview.as_str() {
+                let locked = {
+                    let map = shared
+                        .raw_extract_locks
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    map.get(&cand.asset_id)
+                        .is_some_and(|m| m.try_lock().is_err())
+                };
+                if locked {
                     continue;
                 }
             }
@@ -3746,5 +3958,370 @@ mod tests {
             .expect("regenerates after crash");
         assert!(!regenerated.is_empty());
         assert_eq!(proc.call_count(), 1);
+    }
+
+    struct FakeRawExtractor {
+        calls: AtomicUsize,
+        outcome: Mutex<
+            Box<
+                dyn Fn() -> Result<crate::metadata::ExtractedRawPreview, RawPreviewError>
+                    + Send
+                    + Sync,
+            >,
+        >,
+    }
+
+    impl FakeRawExtractor {
+        fn returning_jpeg(bytes: Vec<u8>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                outcome: Mutex::new(Box::new(move || {
+                    Ok(crate::metadata::ExtractedRawPreview {
+                        tag: "JpgFromRaw".to_string(),
+                        bytes: bytes.clone(),
+                    })
+                })),
+            })
+        }
+
+        fn returning_err(err: RawPreviewError) -> Arc<Self> {
+            Arc::new(Self {
+                calls: AtomicUsize::new(0),
+                outcome: Mutex::new(Box::new(move || Err(err.clone()))),
+            })
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    impl RawPreviewExtractor for FakeRawExtractor {
+        fn extract_raw_preview<'a>(
+            &'a self,
+            _file_path: &'a Path,
+            _timeout: Duration,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<crate::metadata::ExtractedRawPreview, RawPreviewError>,
+                    > + Send
+                    + 'a,
+            >,
+        > {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let res = (self
+                .outcome
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner))();
+            Box::pin(async move { res })
+        }
+    }
+
+    async fn asset_status_of(pool: &SqlitePool, asset_id: &AssetId) -> String {
+        let row: (String,) = sqlx::query_as("SELECT status FROM assets WHERE id = ?;")
+            .bind(asset_id.as_str())
+            .fetch_one(pool)
+            .await
+            .expect("query status");
+        row.0
+    }
+
+    #[tokio::test]
+    async fn non_image_dng_becomes_error_404() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "x.dng")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new(fix.pool.clone(), fix.cache_dir.clone(), proc.clone());
+
+        let res = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await;
+        assert_eq!(res, Err(ProtocolError::NotFound));
+        assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "error");
+        assert_eq!(proc.call_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn raw_preview_extracted_once_for_thumb_grid_and_preview() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "shot.dng")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let jpeg = std::fs::read(fixtures_dir().join("image_orientation_6.jpg")).expect("read jpg");
+        let extractor = FakeRawExtractor::returning_jpeg(jpeg);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc.clone(),
+            extractor.clone(),
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let (g, p) = tokio::join!(
+            svc.get_or_generate(&asset_id, DerivativeKind::ThumbGrid),
+            svc.get_or_generate(&asset_id, DerivativeKind::Preview),
+        );
+        let grid_bytes = g.expect("thumb_grid");
+        let prev_bytes = p.expect("preview");
+        assert!(!grid_bytes.is_empty() && !prev_bytes.is_empty());
+        assert_eq!(extractor.calls(), 1, "raw preview must be extracted once");
+        assert_eq!(proc.call_count(), 2);
+
+        // Resulting thumb_grid from orientation 6 JPEG (640x480 landscape -> portrait 192x256).
+        let thumb_path = resolve_cache_path(
+            &fix.cache_dir,
+            &cache_relative_path(&asset_id, DerivativeKind::ThumbGrid),
+        );
+        let thumb_img =
+            libvips::VipsImage::new_from_file(thumb_path.to_str().unwrap()).expect("open webp");
+        assert_eq!(thumb_img.get_width(), 192);
+        assert_eq!(thumb_img.get_height(), 256);
+    }
+
+    #[tokio::test]
+    async fn raw_preview_is_internal_and_never_served_by_url() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "shot.cr3")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let jpeg = std::fs::read(fixtures_dir().join("image_orientation_1.jpg")).expect("read jpg");
+        let extractor = FakeRawExtractor::returning_jpeg(jpeg);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            extractor,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+        let _ = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await
+            .expect("thumb_grid");
+
+        let uri: http::Uri = format!("asset-thumb://localhost/{}/raw_preview", asset_id.as_str())
+            .parse()
+            .expect("uri");
+        let resp = handle_protocol_request(Some(&svc), &http::Method::GET, &uri).await;
+        assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
+        assert!(resp.body().is_empty());
+    }
+
+    #[tokio::test]
+    async fn raw_preview_rejects_short_or_bad_header_bytes_and_marks_error() {
+        let mut short = vec![0xFFu8, 0xD8, 0xFF, 0xE0];
+        short.resize(100, 0);
+        for bad_bytes in [short, vec![0x89u8; 5000]] {
+            let fix = setup_scanned_fixture(&[("not_an_image.txt", "bad.nef")]).await;
+            let asset_id = first_asset_id(&fix.pool).await;
+            let extractor = FakeRawExtractor::returning_jpeg(bad_bytes);
+            let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+            let svc = DerivativeService::new_with_extractors(
+                fix.pool.clone(),
+                fix.cache_dir.clone(),
+                proc,
+                extractor,
+                GENERATION_TIMEOUT,
+                PROCESSOR_VERSION,
+                GENERATION_CONCURRENCY_LIMIT,
+            );
+
+            let res = svc
+                .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+                .await;
+            assert_eq!(res, Err(ProtocolError::NotFound));
+            assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "error");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_preview_over_64mb_returns_404_without_writing_cache() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "huge.arw")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let extractor = FakeRawExtractor::returning_err(RawPreviewError::TooLarge);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            extractor,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let res = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await;
+        assert_eq!(res, Err(ProtocolError::NotFound));
+        let raw_cache = resolve_cache_path(
+            &fix.cache_dir,
+            &cache_relative_path(&asset_id, DerivativeKind::RawPreview),
+        );
+        assert!(!raw_cache.exists());
+    }
+
+    #[tokio::test]
+    async fn raw_preview_timeout_and_exiftool_unavailable_return_503_without_marking_error() {
+        for err in [
+            RawPreviewError::Timeout,
+            RawPreviewError::ExifToolUnavailable,
+        ] {
+            let fix = setup_scanned_fixture(&[("not_an_image.txt", "slow.raf")]).await;
+            let asset_id = first_asset_id(&fix.pool).await;
+            let extractor = FakeRawExtractor::returning_err(err);
+            let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+            let svc = DerivativeService::new_with_extractors(
+                fix.pool.clone(),
+                fix.cache_dir.clone(),
+                proc,
+                extractor,
+                GENERATION_TIMEOUT,
+                PROCESSOR_VERSION,
+                GENERATION_CONCURRENCY_LIMIT,
+            );
+
+            let res = svc
+                .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+                .await;
+            assert_eq!(res, Err(ProtocolError::ServiceUnavailable));
+            assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "present");
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_preview_follows_fingerprint_freshness_and_eviction() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "cam.orf")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let jpeg = std::fs::read(fixtures_dir().join("image_orientation_1.jpg")).expect("read jpg");
+        let extractor = FakeRawExtractor::returning_jpeg(jpeg);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc.clone(),
+            extractor.clone(),
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let _ = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await
+            .expect("first gen");
+        assert_eq!(extractor.calls(), 1);
+
+        // Changing fingerprint invalidates both webp and raw_preview.
+        let mut conn = fix.pool.acquire().await.expect("acquire");
+        sqlx::query("UPDATE files SET size_bytes = size_bytes + 123;")
+            .execute(&mut *conn)
+            .await
+            .expect("bump size");
+        drop(conn);
+
+        let _ = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await
+            .expect("regen after fingerprint change");
+        assert_eq!(extractor.calls(), 2);
+
+        // Eviction tracks `raw_preview` bytes and removes it when old and over cap.
+        let raw_path = resolve_cache_path(
+            &fix.cache_dir,
+            &cache_relative_path(&asset_id, DerivativeKind::RawPreview),
+        );
+        assert!(raw_path.exists());
+        let mut conn = fix.pool.acquire().await.expect("acquire");
+        sqlx::query("UPDATE derivatives SET size_bytes = 25000000, last_used_at_ms = 100 WHERE kind = 'raw_preview';")
+            .execute(&mut *conn)
+            .await
+            .expect("inflate raw size");
+        crate::database::set_cache_cap_bytes(&mut conn, 20_000_000, 10_000)
+            .await
+            .expect("set cap");
+        drop(conn);
+
+        let report = svc
+            .evict_if_over_cap_at(true, 1_000_000)
+            .await
+            .expect("evict");
+        assert!(report.evicted_rows >= 1);
+        assert!(!raw_path.exists());
+    }
+
+    #[tokio::test]
+    #[ignore = "Manual RAW probe against PM_RAW_SAMPLE (TASK-2B D / amendment 35 §5)"]
+    async fn raw_sample_probe() {
+        let sample_env = std::env::var("PM_RAW_SAMPLE")
+            .expect("PM_RAW_SAMPLE must be set to a single RAW file path");
+        assert!(
+            !sample_env.trim().is_empty(),
+            "PM_RAW_SAMPLE must not be empty"
+        );
+        let sample_path = PathBuf::from(&sample_env);
+        assert!(sample_path.is_file(), "PM_RAW_SAMPLE target must exist");
+
+        let adapter =
+            crate::metadata::ExifToolAdapter::new().expect("ExifTool must be available for probe");
+        let raw_meta = adapter
+            .extract_metadata(&sample_path, Some(Duration::from_secs(30)))
+            .await
+            .expect("extract RAW metadata");
+        let extracted = adapter
+            .extract_raw_preview(&sample_path, Duration::from_secs(30))
+            .await
+            .expect("extract embedded JPEG preview");
+
+        let temp = tempdir().expect("tempdir");
+        let preview_jpg = temp.path().join("extracted_preview.jpg");
+        std::fs::write(&preview_jpg, &extracted.bytes).expect("write temp preview");
+        let preview_meta = adapter
+            .extract_metadata(&preview_jpg, Some(Duration::from_secs(10)))
+            .await
+            .expect("extract preview JPEG metadata");
+
+        let vips = VipsImageProcessor::new().expect("VipsImageProcessor");
+        let thumb_out = temp.path().join("thumb_256.webp");
+        let thumb_res = vips
+            .generate_derivative_atomic(
+                &preview_jpg,
+                &thumb_out,
+                ThumbnailGenOptions {
+                    max_edge: 256,
+                    quality: 80,
+                },
+            )
+            .expect("generate 256px thumb");
+        let prev_out = temp.path().join("preview_2048.webp");
+        let prev_res = vips
+            .generate_derivative_atomic(
+                &preview_jpg,
+                &prev_out,
+                ThumbnailGenOptions {
+                    max_edge: 2048,
+                    quality: 85,
+                },
+            )
+            .expect("generate 2048px preview");
+
+        // Never print sample_env, folder, or file name (amendment §5).
+        println!(
+            "RAW_PROBE tag={} preview_bytes={} raw_w={:?} raw_h={:?} raw_orientation={:?} preview_w={:?} preview_h={:?} preview_orientation={:?} thumb_out={}x{} preview_out={}x{}",
+            extracted.tag,
+            extracted.bytes.len(),
+            raw_meta.width,
+            raw_meta.height,
+            raw_meta.orientation,
+            preview_meta.width,
+            preview_meta.height,
+            preview_meta.orientation,
+            thumb_res.width,
+            thumb_res.height,
+            prev_res.width,
+            prev_res.height,
+        );
     }
 }
