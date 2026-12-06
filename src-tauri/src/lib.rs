@@ -143,6 +143,7 @@ pub fn run() {
             commands::set_auto_scan,
             commands::count_assets,
             commands::list_assets,
+            commands::list_folders,
             commands::get_asset,
             commands::set_wanted_thumbnails,
             commands::get_thumbnail_stats,

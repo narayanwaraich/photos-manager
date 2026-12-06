@@ -109,15 +109,21 @@ Tagged discriminated union on the `kind` field:
 
 ### Catalogue Commands (`src-tauri/src/commands/catalog.rs`)
 
-1. **`list_assets(request: { rootId?: string, cursor?: string, limit?: number }) -> Result<ListAssetsResponse, IpcError>`**
-   - Default `limit`: 200; hard maximum: 1000 (values outside `1..=1000` are clamped, not rejected).
-   - Keyset pagination ordered by `(files.modified_at_ms DESC, files.id DESC)` using index `idx_files_mtime`, over assets with `status IN ('present', 'error')`, primary file `status != 'missing'`, and root `status != 'removed'`.
+1. **`count_assets(filter: { rootId?: string, folderId?: string }) -> Result<number, IpcError>`**
+   - Returns the exact visible asset count matching `filter` using the same visibility predicate as `list_assets`. If both `folderId` and `rootId` are set, `folderId` wins (recursive subtree of non-missing folders under active/offline roots). Invalid IDs return `invalid_request`; an unknown or missing `folderId` returns `0`.
+
+2. **`list_assets(request: { rootId?: string, folderId?: string, cursor?: string, offset?: number, limit?: number }) -> Result<ListAssetsResponse, IpcError>`**
+   - Default `limit`: 200; hard maximum: 1000 (values outside `1..=1000` are clamped, not rejected). `cursor` and `offset` are mutually exclusive (`invalid_request`).
+   - Ordered by `(files.modified_at_ms DESC, files.id DESC)` over assets with `status IN ('present', 'error')`, primary file `status != 'missing'`, and root `status != 'removed'`. If `folderId` is set, filters recursively to that folder's non-missing subtree using `DirectFolder` (`idx_files_folder_mtime`), `SmallSubtree` (`subtree -> idx_files_folder_mtime`, `<= 2000` files), or `HugeSubtree` (`idx_files_mtime` filtered by `subtree`). `folderId` wins over `rootId`.
    - Offline roots' assets remain listed with `available: false` (spec §14.2).
    - `cursor` is an opaque token (`c1_<hex>`) never constructed by the frontend; an unparseable cursor returns `invalid_cursor`.
-   - Item DTO: `{ assetId, name, format, available, hasError, version }` (`version` is `files.modified_at_ms` used only for `?v=`). Zero filesystem paths cross IPC.
+   - Item DTO: `{ assetId, rootId, name, format, available, hasError, version }` (`version` is `files.modified_at_ms` used only for `?v=`). Zero filesystem paths cross IPC.
 
-2. **`get_asset(assetId: string) -> Result<AssetDetail, IpcError>`**
+3. **`get_asset(assetId: string) -> Result<AssetDetail, IpcError>`**
    - Returns `{ assetId, name, format, sizeBytes, modifiedAtMs, rootName, available, hasError, version }`, or `not_found`. Zero filesystem paths cross IPC.
+
+4. **`list_folders(rootId: string) -> Result<FolderTreeNode[], IpcError>`**
+   - Returns all non-missing folders (excluding the root row itself) for `rootId`, ordered by `parent_id NULLS FIRST, name COLLATE NOCASE, id`, with `{ folderId, parentId, name, assetCount, subtreeCount }`. Root-level top folders have `parentId: null`. Zero filesystem paths cross IPC.
 
 ### On-Demand Derivative Serving (`asset-thumb` Protocol)
 
@@ -148,8 +154,8 @@ Tagged discriminated union on the `kind` field:
   - Last-use timestamps are batched in memory and flushed in one transaction at most every 30 s, before eviction, and on clean exit.
   - Eviction removes least recently used derivatives (`last_used_at_ms`, `id`) down to 90% of cap, skipping rows used in the last 60 s and keys in flight, deleting the file first and then the DB row (never touching paths outside `<cache_dir>/derivatives/`). Evicting a thumbnail of an on-screen tile simply causes it to be regenerated on the next request.
 
-### Honest Limits (TASK-2A / TASK-2B A2–B)
+### Honest Limits (TASK-2A / TASK-2B A1–C)
 
 - **No background pre-generation job:** Thumbnails are generated only when requested by the grid or viewer; there is still no background pre-generation job.
 - **First view speed:** The first view of a large uncached folder generates visible tiles on demand; subsequent views serve directly from cache.
-- **UI scope:** Offset windowing, priority wanted sets, and cache cap eviction are active; folder tree, arrow-key navigation, and RAW previews follow in Commits 4–5.
+- **UI scope:** Offset windowing, priority wanted sets, cache cap eviction, folder tree navigation, and roving-tabindex grid arrow keys are active; RAW Tier 1 previews follow in Commit 5.

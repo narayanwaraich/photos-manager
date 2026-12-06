@@ -18,6 +18,8 @@ import { columnsFor, computeVisibleRange } from "../lib/gridLayout";
 import { isStale, windowsForRange, windowsToKeep } from "../lib/gridWindows";
 import { buildWantedList } from "../lib/wantedList";
 import { summariseFrames, type FrameSummary } from "../lib/frameMeter";
+import { nextIndex, scrollTopToReveal } from "../lib/gridKeys";
+import type { LibrarySelection } from "./FolderTree";
 import {
   applyRootAvailability,
   buildRootAvailabilityMap,
@@ -83,6 +85,7 @@ type WindowMap = Record<number, AssetListItem[]>;
 interface PhotoGridProps {
   refreshSignal?: number;
   liveRoots?: RootSummary[] | null;
+  filter?: LibrarySelection;
   viewerOpen?: boolean;
   onViewerOpenChange?: (open: boolean) => void;
 }
@@ -102,13 +105,22 @@ function formatModifiedDate(ms: number): string {
 export function PhotoGrid({
   refreshSignal = 0,
   liveRoots = null,
+  filter = { kind: "all" },
   viewerOpen = false,
   onViewerOpenChange,
 }: PhotoGridProps) {
   const platform = useMemo(() => detectThumbPlatform(), []);
 
   const [roots, setRoots] = useState<RootSummary[]>([]);
-  const [selectedRootId, setSelectedRootId] = useState<string>("");
+
+  const filterRootId = filter.kind === "root" ? filter.rootId : undefined;
+  const filterFolderId = filter.kind === "folder" ? filter.folderId : undefined;
+  const filterKey =
+    filter.kind === "all"
+      ? "all"
+      : filter.kind === "root"
+        ? `root:${filter.rootId}`
+        : `folder:${filter.folderId}`;
 
   const [totalCount, setTotalCount] = useState<number | null>(null);
   const [loadedWindows, setLoadedWindows] = useState<WindowMap>({});
@@ -131,6 +143,7 @@ export function PhotoGrid({
     useState<ViewerPreviewFailure | null>(null);
   const [pendingFocusAssetId, setPendingFocusAssetId] = useState<string | null>(null);
   const [restoredFocusAssetId, setRestoredFocusAssetId] = useState<string | null>(null);
+  const [focusedIndex, setFocusedIndex] = useState<number>(0);
 
   // Dev-only frame meter & thumbnail queue counters (compiled out of production builds via import.meta.env.DEV)
   const [frameMeterEnabled, setFrameMeterEnabled] = useState<boolean>(false);
@@ -145,6 +158,8 @@ export function PhotoGrid({
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const tileButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const tileButtonByIndexRef = useRef<Map<number, HTMLButtonElement>>(new Map());
+  const pendingKeyboardFocusIndexRef = useRef<number | null>(null);
   const lastViewedAssetIdRef = useRef<string | null>(null);
   const wasViewerOpenRef = useRef<boolean>(false);
 
@@ -154,8 +169,11 @@ export function PhotoGrid({
   const inFlightWindowsRef = useRef<Set<number>>(new Set());
   const viewportCenterWindowRef = useRef<number>(0);
   const neededWindowsRef = useRef<number[]>([]);
-  const selectedRootRef = useRef<string>(selectedRootId);
-  selectedRootRef.current = selectedRootId;
+  const activeFilterRef = useRef<{ rootId?: string; folderId?: string }>({
+    rootId: filterRootId,
+    folderId: filterFolderId,
+  });
+  activeFilterRef.current = { rootId: filterRootId, folderId: filterFolderId };
 
   const frameTimestampsRef = useRef<number[]>([]);
   const lastScrollMsRef = useRef<number>(0);
@@ -172,34 +190,40 @@ export function PhotoGrid({
     }
   }, []);
 
-  const refreshTotalAndReset = useCallback(async (rootFilter: string, resetScroll: boolean) => {
-    const gen = ++generationRef.current;
-    inFlightWindowsRef.current.clear();
-    loadedWindowsRef.current = {};
-    setLoadedWindows({});
-    setInFlightCount(0);
-    setLoadingInitial(true);
-    setListError(null);
-    if (resetScroll) {
-      setScrollTop(0);
-      if (scrollContainerRef.current) {
-        scrollContainerRef.current.scrollTop = 0;
+  const refreshTotalAndReset = useCallback(
+    async (nextFilter: { rootId?: string; folderId?: string }, resetScroll: boolean) => {
+      const gen = ++generationRef.current;
+      inFlightWindowsRef.current.clear();
+      loadedWindowsRef.current = {};
+      setLoadedWindows({});
+      setInFlightCount(0);
+      setLoadingInitial(true);
+      setListError(null);
+      if (resetScroll) {
+        setFocusedIndex(0);
+        pendingKeyboardFocusIndexRef.current = null;
+        setScrollTop(0);
+        if (scrollContainerRef.current) {
+          scrollContainerRef.current.scrollTop = 0;
+        }
       }
-    }
 
-    const res = await countAssets({
-      rootId: rootFilter === "" ? undefined : rootFilter,
-    });
-    if (isStale(gen, generationRef.current)) return;
+      const res = await countAssets({
+        rootId: nextFilter.rootId,
+        folderId: nextFilter.folderId,
+      });
+      if (isStale(gen, generationRef.current)) return;
 
-    if (res.status === "ok") {
-      setTotalCount(res.data);
-    } else {
-      setTotalCount(0);
-      setListError(res.error.message);
-    }
-    setLoadingInitial(false);
-  }, []);
+      if (res.status === "ok") {
+        setTotalCount(res.data);
+      } else {
+        setTotalCount(0);
+        setListError(res.error.message);
+      }
+      setLoadingInitial(false);
+    },
+    [],
+  );
 
   useEffect(() => {
     if (liveRoots === null) {
@@ -207,12 +231,15 @@ export function PhotoGrid({
     }
   }, [fetchRootsList, refreshSignal, liveRoots]);
 
-  const prevRootFilterRef = useRef<string>(selectedRootId);
+  const prevFilterKeyRef = useRef<string>(filterKey);
   useEffect(() => {
-    const rootChanged = prevRootFilterRef.current !== selectedRootId;
-    prevRootFilterRef.current = selectedRootId;
-    void refreshTotalAndReset(selectedRootId, rootChanged);
-  }, [refreshTotalAndReset, selectedRootId, refreshSignal]);
+    const filterChanged = prevFilterKeyRef.current !== filterKey;
+    prevFilterKeyRef.current = filterKey;
+    void refreshTotalAndReset(
+      { rootId: filterRootId, folderId: filterFolderId },
+      filterChanged,
+    );
+  }, [refreshTotalAndReset, filterKey, filterRootId, filterFolderId, refreshSignal]);
 
   const effectiveRoots = liveRoots ?? roots;
   const availabilityByRoot = useMemo(
@@ -313,7 +340,7 @@ export function PhotoGrid({
     }
 
     const gen = generationRef.current;
-    const rootFilter = selectedRootRef.current;
+    const currentFilter = activeFilterRef.current;
 
     while (inFlightWindowsRef.current.size < MAX_IN_FLIGHT_WINDOWS) {
       const nextWin = neededWindowsRef.current.find(
@@ -329,7 +356,8 @@ export function PhotoGrid({
       setInFlightCount(inFlightWindowsRef.current.size);
 
       void listAssets({
-        rootId: rootFilter === "" ? undefined : rootFilter,
+        rootId: currentFilter.rootId,
+        folderId: currentFilter.folderId,
         offset: nextWin * WINDOW_SIZE,
         limit: WINDOW_SIZE,
       }).then((res) => {
@@ -527,6 +555,7 @@ export function PhotoGrid({
       return;
     }
 
+    setFocusedIndex(foundIndex);
     setRestoredFocusAssetId(pendingFocusAssetId);
     btn.focus({ preventScroll: true });
     setPendingFocusAssetId(null);
@@ -684,11 +713,81 @@ export function PhotoGrid({
     setViewerIndex(index);
   };
 
+  const effectiveFocusedIndex =
+    safeTotal > 0 ? Math.max(0, Math.min(safeTotal - 1, focusedIndex)) : -1;
+  const focusedTileRendered =
+    effectiveFocusedIndex >= 0 &&
+    getItemAt(effectiveFocusedIndex) !== undefined &&
+    effectiveFocusedIndex >= visibleRange.firstIndex &&
+    effectiveFocusedIndex <= visibleRange.lastIndex;
+
+  useEffect(() => {
+    const pending = pendingKeyboardFocusIndexRef.current;
+    if (pending === null || viewerOpen) return;
+    const btn = tileButtonByIndexRef.current.get(pending);
+    if (btn) {
+      pendingKeyboardFocusIndexRef.current = null;
+      btn.focus({ preventScroll: true });
+    }
+  }, [reconciledWindows, visibleRange.firstIndex, visibleRange.lastIndex, viewerOpen]);
+
+  const handleGridKeyDown = useCallback(
+    (e: React.KeyboardEvent<HTMLDivElement>) => {
+      if (safeTotal === 0) return;
+      if (
+        e.key !== "ArrowLeft" &&
+        e.key !== "ArrowRight" &&
+        e.key !== "ArrowUp" &&
+        e.key !== "ArrowDown" &&
+        e.key !== "Home" &&
+        e.key !== "End"
+      ) {
+        return;
+      }
+      e.preventDefault();
+      const current = effectiveFocusedIndex >= 0 ? effectiveFocusedIndex : 0;
+      const targetIdx = nextIndex({
+        key: e.key,
+        index: current,
+        columns,
+        total: safeTotal,
+      });
+      if (targetIdx < 0 || targetIdx >= safeTotal) return;
+
+      setFocusedIndex(targetIdx);
+      pendingKeyboardFocusIndexRef.current = targetIdx;
+
+      const el = scrollContainerRef.current;
+      if (el) {
+        const row = Math.floor(targetIdx / columns);
+        const itemTop = row * ROW_HEIGHT;
+        const itemBottom = itemTop + TILE_SIZE;
+        const innerHeight = Math.max(TILE_SIZE, el.clientHeight - GRID_GAP * 2);
+        const nextScrollTop = scrollTopToReveal({
+          itemTop,
+          itemBottom,
+          scrollTop: el.scrollTop,
+          viewportHeight: innerHeight,
+        });
+        if (nextScrollTop !== el.scrollTop) {
+          el.scrollTop = nextScrollTop;
+          setScrollTop(nextScrollTop);
+        }
+      }
+
+      const targetBtn = tileButtonByIndexRef.current.get(targetIdx);
+      if (targetBtn) {
+        pendingKeyboardFocusIndexRef.current = null;
+        targetBtn.focus({ preventScroll: true });
+      }
+    },
+    [safeTotal, effectiveFocusedIndex, columns],
+  );
+
   return (
     <section
       aria-label="Photo library"
       style={{
-        marginTop: "1.5rem",
         padding: "1rem",
         border: "1px solid #cbd5e1",
         borderRadius: "8px",
@@ -711,36 +810,6 @@ export function PhotoGrid({
           <span style={{ fontSize: "0.9rem", color: "#334155" }}>
             {totalCount === null ? "…" : `${totalCount} ${totalCount === 1 ? "photo" : "photos"}`}
           </span>
-        </div>
-
-        <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
-          <label
-            htmlFor="photo-grid-root-filter"
-            style={{ fontSize: "0.9rem", fontWeight: 600, color: "#1e293b" }}
-          >
-            Folder
-          </label>
-          <select
-            id="photo-grid-root-filter"
-            className="pg-select"
-            value={selectedRootId}
-            onChange={(e) => setSelectedRootId(e.target.value)}
-            style={{
-              padding: "0.4rem 0.6rem",
-              border: "1px solid #94a3b8",
-              borderRadius: "4px",
-              backgroundColor: "#ffffff",
-              color: "#0f172a",
-            }}
-          >
-            <option value="">All folders</option>
-            {effectiveRoots.map((root) => (
-              <option key={root.id} value={root.id}>
-                {root.label}
-                {root.status === "Offline" ? " (Not available)" : ""}
-              </option>
-            ))}
-          </select>
         </div>
       </div>
 
@@ -808,7 +877,12 @@ export function PhotoGrid({
           <button
             type="button"
             className="pg-btn"
-            onClick={() => void refreshTotalAndReset(selectedRootId, false)}
+            onClick={() =>
+              void refreshTotalAndReset(
+                { rootId: filterRootId, folderId: filterFolderId },
+                false,
+              )
+            }
             style={{
               padding: "0.4rem 0.85rem",
               backgroundColor: "#ffffff",
@@ -830,7 +904,7 @@ export function PhotoGrid({
 
       {!loadingInitial && !listError && safeTotal === 0 && (
         <p style={{ color: "#334155", margin: "2rem 0" }}>
-          {selectedRootId === ""
+          {filter.kind === "all"
             ? "No photos yet. Add a folder and press Scan."
             : "No supported photos in this folder yet."}
         </p>
@@ -840,7 +914,8 @@ export function PhotoGrid({
         <div
           ref={scrollContainerRef}
           aria-label="Photo grid"
-          tabIndex={-1}
+          tabIndex={focusedTileRendered ? -1 : 0}
+          onKeyDown={handleGridKeyDown}
           onScroll={(e) => {
             setScrollTop(e.currentTarget.scrollTop);
             recordScrollBurstFrame();
@@ -914,11 +989,14 @@ export function PhotoGrid({
                       <button
                         key={item.assetId}
                         type="button"
+                        tabIndex={itemIndex === effectiveFocusedIndex ? 0 : -1}
                         ref={(node) => {
                           if (node) {
                             tileButtonRefs.current.set(item.assetId, node);
+                            tileButtonByIndexRef.current.set(itemIndex, node);
                           } else {
                             tileButtonRefs.current.delete(item.assetId);
+                            tileButtonByIndexRef.current.delete(itemIndex);
                           }
                         }}
                         className={
@@ -927,7 +1005,11 @@ export function PhotoGrid({
                             : "pg-tile-btn"
                         }
                         aria-label={item.name}
-                        onClick={() => handleOpenViewer(itemIndex, item.assetId)}
+                        onFocus={() => setFocusedIndex(itemIndex)}
+                        onClick={() => {
+                          setFocusedIndex(itemIndex);
+                          handleOpenViewer(itemIndex, item.assetId);
+                        }}
                         onBlur={() => {
                           if (restoredFocusAssetId === item.assetId) {
                             setRestoredFocusAssetId(null);

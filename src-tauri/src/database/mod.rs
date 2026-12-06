@@ -1639,7 +1639,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 7, "7 migrations must be successfully applied");
+        assert_eq!(count_row.0, 8, "8 migrations must be successfully applied");
 
         // 2. Verify jobs table exists
         let table_row: Option<(String,)> = sqlx::query_as(
@@ -1855,7 +1855,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 7, "Migration 7 must be applied");
+        assert_eq!(count_row.0, 8, "Migration 8 must be applied");
 
         let table_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'derivatives';",
@@ -1889,7 +1889,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 7, "Migration 7 must be applied");
+        assert_eq!(count_row.0, 8, "Migration 8 must be applied");
 
         let idx_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_derivatives_last_used';",

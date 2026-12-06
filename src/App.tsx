@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { getAppInfo, type AppInfoDto, type RootSummary } from "./lib/tauri";
 import { LibraryFolders } from "./components/LibraryFolders";
+import { FolderTree, type LibrarySelection } from "./components/FolderTree";
 import { PhotoGrid } from "./components/PhotoGrid";
 
 const STARTUP_RETRY_DELAY_MS = 100;
@@ -16,6 +17,7 @@ export default function App() {
   const [appInfoError, setAppInfoError] = useState<string | null>(null);
   const [libraryRevision, setLibraryRevision] = useState<number>(0);
   const [liveRoots, setLiveRoots] = useState<RootSummary[] | null>(null);
+  const [selectedFilter, setSelectedFilter] = useState<LibrarySelection>({ kind: "all" });
   const [viewerOpen, setViewerOpen] = useState<boolean>(false);
 
   const handleLibraryChanged = useCallback(() => {
@@ -91,12 +93,30 @@ export default function App() {
             onLibraryChanged={handleLibraryChanged}
             onRootsUpdated={setLiveRoots}
           />
-          <PhotoGrid
-            refreshSignal={libraryRevision}
-            liveRoots={liveRoots}
-            viewerOpen={viewerOpen}
-            onViewerOpenChange={setViewerOpen}
-          />
+          <div
+            style={{
+              display: "flex",
+              alignItems: "flex-start",
+              gap: "1rem",
+              marginTop: "1.5rem",
+            }}
+          >
+            <FolderTree
+              roots={liveRoots ?? []}
+              selection={selectedFilter}
+              onSelect={setSelectedFilter}
+              refreshSignal={libraryRevision}
+            />
+            <div style={{ flex: 1, minWidth: 0 }}>
+              <PhotoGrid
+                refreshSignal={libraryRevision}
+                liveRoots={liveRoots}
+                filter={selectedFilter}
+                viewerOpen={viewerOpen}
+                onViewerOpenChange={setViewerOpen}
+              />
+            </div>
+          </div>
         </>
       )}
     </main>

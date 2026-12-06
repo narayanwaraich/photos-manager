@@ -225,3 +225,13 @@ export const CacheInfoSchema = z.object({
 });
 
 export type CacheInfo = z.infer<typeof CacheInfoSchema>;
+
+export const FolderTreeNodeSchema = z.object({
+  folderId: z.string(),
+  parentId: z.string().nullable(),
+  name: z.string(),
+  assetCount: z.number().int().nonnegative(),
+  subtreeCount: z.number().int().nonnegative(),
+});
+
+export type FolderTreeNode = z.infer<typeof FolderTreeNodeSchema>;

@@ -1,7 +1,10 @@
 use crate::commands::{
     count_assets_impl, encode_cursor, list_assets_impl, AssetFilterDto, ListAssetsRequestDto,
 };
-use crate::database::{count_assets_query_sql, init_pool, list_assets_query_sql, AssetListCursor};
+use crate::database::{
+    count_assets_folder_query_sql, count_assets_query_sql, init_pool, list_assets_folder_query_sql,
+    list_assets_query_sql, AssetListCursor, FolderQueryShape,
+};
 use crate::image_pipeline::vips::VipsImageProcessor;
 use crate::image_pipeline::{ImageProcessor, ThumbnailGenOptions};
 use sqlx::Row;
@@ -560,5 +563,187 @@ fn bench_thumbnail_throughput() {
     let v1_processor = VipsImageProcessor::with_mutex_mode(true).expect("VipsImageProcessor V1");
     for workers in [1usize, 2, 4] {
         run_thumbnail_throughput_with_workers(&v1_processor, &inputs, workers, "V1");
+    }
+}
+
+#[tokio::test]
+#[ignore = "Folder filter G2 small folder and G3 huge folder benchmark (TASK-2B C t)"]
+async fn bench_folder_pages() {
+    let temp = tempdir().expect("tempdir");
+    let pool = init_pool(&temp.path().join("bench_folders.db"))
+        .await
+        .expect("init_pool");
+
+    sqlx::query(
+        "INSERT INTO library_roots (
+           id, label, path_display, path_native, status,
+           follow_symlinks, include_hidden, created_at_ms, updated_at_ms
+         ) VALUES ('r1', 'FolderBench', '/bench', X'2f62656e6368', 'active', 0, 0, 1000, 1000);",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert root");
+
+    sqlx::query(
+        "INSERT INTO folders (
+           id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+         ) VALUES ('f_huge', 'r1', NULL, '', '', X'', X'', 'present'),
+                  ('f_small', 'r1', 'f_huge', 'small', 'small', X'73', X'73', 'present');",
+    )
+    .execute(&pool)
+    .await
+    .expect("insert folders");
+
+    let total = 100_000usize;
+    let small_count = 150usize;
+    let mut tx = pool.begin().await.expect("begin");
+    for i in 0..total {
+        let fid = format!("f_{i:06}");
+        let aid = format!("a_{i:06}");
+        let name = format!("img_{i:06}.jpg");
+        let key = i.to_be_bytes();
+        let mtime = (i / 50) as i64 * 1000;
+        let folder_id = if i < small_count { "f_small" } else { "f_huge" };
+        sqlx::query(
+            "INSERT INTO files (
+               id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+               size_bytes, modified_at_ms, status, created_in_catalog_at_ms, updated_at_ms
+             ) VALUES (?, 'r1', ?, ?, 'jpg', ?, ?, ?, 1024, ?, 'present', 1000, 1000);",
+        )
+        .bind(&fid)
+        .bind(folder_id)
+        .bind(&name)
+        .bind(&name)
+        .bind(&key[..])
+        .bind(&key[..])
+        .bind(mtime)
+        .execute(&mut *tx)
+        .await
+        .expect("insert file");
+
+        sqlx::query(
+            "INSERT INTO assets (
+               id, kind, primary_file_id, format, is_favorite, status,
+               created_in_catalog_at_ms, updated_at_ms
+             ) VALUES (?, 'image', ?, 'jpeg', 0, 'present', 1000, 1000);",
+        )
+        .bind(&aid)
+        .bind(&fid)
+        .execute(&mut *tx)
+        .await
+        .expect("insert asset");
+    }
+    tx.commit().await.expect("commit");
+
+    let mut conn = pool.acquire().await.expect("acquire");
+    for (label, sql, has_offset) in [
+        (
+            "G2_small_direct",
+            list_assets_folder_query_sql(FolderQueryShape::DirectFolder, false, true),
+            true,
+        ),
+        (
+            "G2_small_subtree",
+            list_assets_folder_query_sql(FolderQueryShape::SmallSubtree, false, true),
+            true,
+        ),
+        (
+            "G3_huge_subtree",
+            list_assets_folder_query_sql(FolderQueryShape::HugeSubtree, false, true),
+            true,
+        ),
+        ("G3_count_folder", count_assets_folder_query_sql(), false),
+    ] {
+        let plan_sql = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut q = sqlx::query(&plan_sql).bind("f_small");
+        if has_offset {
+            q = q.bind(200i64).bind(0i64);
+        }
+        let rows = q.fetch_all(&mut *conn).await.expect("explain");
+        for r in rows {
+            let detail: String = r.try_get("detail").unwrap_or_default();
+            println!("BENCH folder_plan shape={label} detail=\"{detail}\"");
+        }
+    }
+    drop(conn);
+
+    // Measure 50 calls each for G2 small folder and G3 huge folder (100k subtree)
+    let mut g2_first_ms = Vec::with_capacity(50);
+    let mut g3_first_ms = Vec::with_capacity(50);
+    let mut g3_off50k_ms = Vec::with_capacity(50);
+    let mut g3_count_ms = Vec::with_capacity(50);
+
+    for _ in 0..50 {
+        let t = Instant::now();
+        let res = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                folder_id: Some("f_small".to_string()),
+                offset: Some(0),
+                limit: Some(200),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("g2 first");
+        assert_eq!(res.items.len(), small_count);
+        g2_first_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let res = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                folder_id: Some("f_huge".to_string()),
+                offset: Some(0),
+                limit: Some(200),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("g3 first");
+        assert_eq!(res.items.len(), 200);
+        g3_first_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let res = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                folder_id: Some("f_huge".to_string()),
+                offset: Some(50_000),
+                limit: Some(200),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("g3 off50k");
+        assert_eq!(res.items.len(), 200);
+        g3_off50k_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+
+        let t = Instant::now();
+        let cnt = count_assets_impl(
+            &pool,
+            AssetFilterDto {
+                root_id: None,
+                folder_id: Some("f_huge".to_string()),
+            },
+        )
+        .await
+        .expect("g3 count");
+        assert_eq!(cnt, total as i64);
+        g3_count_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    for (op, mut samples) in [
+        ("g2_small_first_page", g2_first_ms),
+        ("g3_huge_first_page", g3_first_ms),
+        ("g3_huge_offset_50000", g3_off50k_ms),
+        ("g3_huge_count", g3_count_ms),
+    ] {
+        samples.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "BENCH folder_pages op={op} calls=50 p50_ms={:.3} p95_ms={:.3}",
+            percentile_ms(&samples, 0.50),
+            percentile_ms(&samples, 0.95)
+        );
     }
 }

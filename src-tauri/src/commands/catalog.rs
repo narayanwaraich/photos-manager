@@ -4,10 +4,10 @@ use thiserror::Error;
 
 use crate::commands::error::{fixed_message_for_code, IpcError};
 use crate::database::{
-    count_assets_by_filter, get_asset_detail, list_assets_page, AssetFilter, AssetListCursor,
-    ListAssetsFilter,
+    count_assets_by_filter, get_asset_detail, list_assets_page, list_folders_for_root, AssetFilter,
+    AssetListCursor, ListAssetsFilter,
 };
-use crate::domain::{AssetId, AssetStatus, CatalogueError, RootStatus};
+use crate::domain::{AssetId, AssetStatus, CatalogueError, RootId, RootStatus};
 
 pub const DEFAULT_LIST_ASSETS_LIMIT: i64 = 200;
 pub const MAX_LIST_ASSETS_LIMIT: i64 = 1000;
@@ -98,6 +98,16 @@ pub struct AssetDetailDto {
     pub version: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderTreeNodeDto {
+    pub folder_id: String,
+    pub parent_id: Option<String>,
+    pub name: String,
+    pub asset_count: i64,
+    pub subtree_count: i64,
+}
+
 pub fn encode_cursor(cursor: &AssetListCursor) -> String {
     let raw = format!("{}:{}", cursor.modified_at_ms, cursor.file_id);
     let mut out = String::with_capacity(3 + raw.len() * 2);
@@ -140,25 +150,26 @@ pub fn decode_cursor(encoded: &str) -> Result<AssetListCursor, CatalogError> {
     })
 }
 
-fn validate_asset_filter(
-    root_id: Option<String>,
-    folder_id: Option<String>,
-) -> Result<AssetFilter, IpcError> {
+fn validate_asset_filter(root_id: Option<String>, folder_id: Option<String>) -> AssetFilter {
     let clean_root = root_id.filter(|id| !id.trim().is_empty());
     let clean_folder = folder_id.filter(|id| !id.trim().is_empty());
-    // `folderId` becomes supported in Theme C; reject until then (TASK-2B A1 c).
+    // `folderId` wins over `rootId` when both are provided (TASK-2B C t).
     if clean_folder.is_some() {
-        return Err(CatalogError::InvalidRequest.into());
+        AssetFilter {
+            root_id: None,
+            folder_id: clean_folder,
+        }
+    } else {
+        AssetFilter {
+            root_id: clean_root,
+            folder_id: None,
+        }
     }
-    Ok(AssetFilter {
-        root_id: clean_root,
-        folder_id: None,
-    })
 }
 
 /// Plain async service logic for `count_assets` (testable without Tauri runtime).
 pub async fn count_assets_impl(pool: &SqlitePool, filter: AssetFilterDto) -> Result<i64, IpcError> {
-    let db_filter = validate_asset_filter(filter.root_id, filter.folder_id)?;
+    let db_filter = validate_asset_filter(filter.root_id, filter.folder_id);
     let mut conn = pool.acquire().await.map_err(CatalogueError::Database)?;
     let total = count_assets_by_filter(&mut conn, &db_filter)
         .await
@@ -190,7 +201,7 @@ pub async fn list_assets_impl(
         .unwrap_or(DEFAULT_LIST_ASSETS_LIMIT)
         .clamp(1, MAX_LIST_ASSETS_LIMIT);
 
-    let asset_filter = validate_asset_filter(request.root_id, request.folder_id)?;
+    let asset_filter = validate_asset_filter(request.root_id, request.folder_id);
     let filter = ListAssetsFilter {
         filter: asset_filter,
         cursor,
@@ -247,6 +258,39 @@ pub async fn get_asset_impl(
         has_error: detail.asset_status == AssetStatus::Error,
         version: detail.modified_at_ms,
     })
+}
+
+/// Plain async service logic for `list_folders` (testable without Tauri runtime).
+pub async fn list_folders_impl(
+    pool: &SqlitePool,
+    root_id_str: &str,
+) -> Result<Vec<FolderTreeNodeDto>, IpcError> {
+    if root_id_str.trim().is_empty() {
+        return Err(CatalogError::InvalidRequest.into());
+    }
+    let mut conn = pool.acquire().await.map_err(CatalogueError::Database)?;
+    let records = list_folders_for_root(&mut conn, &RootId::from(root_id_str))
+        .await
+        .map_err(IpcError::from)?;
+
+    Ok(records
+        .into_iter()
+        .map(|r| FolderTreeNodeDto {
+            folder_id: r.folder_id,
+            parent_id: r.parent_id,
+            name: r.name,
+            asset_count: r.asset_count,
+            subtree_count: r.subtree_count,
+        })
+        .collect())
+}
+
+#[tauri::command]
+pub async fn list_folders(
+    root_id: String,
+    pool: tauri::State<'_, SqlitePool>,
+) -> Result<Vec<FolderTreeNodeDto>, IpcError> {
+    list_folders_impl(&pool, &root_id).await
 }
 
 #[tauri::command]
@@ -1115,17 +1159,6 @@ mod tests {
         .await
         .expect_err("negative offset must fail");
         assert_eq!(neg_err.code, "invalid_request");
-
-        let folder_err = count_assets_impl(
-            &pool,
-            AssetFilterDto {
-                root_id: None,
-                folder_id: Some("f1".to_string()),
-            },
-        )
-        .await
-        .expect_err("folderId unsupported until C");
-        assert_eq!(folder_err.code, "invalid_request");
     }
 
     #[tokio::test]
@@ -1165,5 +1198,565 @@ mod tests {
                 "Offset window must not use TEMP B-TREE for ORDER BY, got: {details:?}"
             );
         }
+    }
+
+    async fn insert_folder_row(
+        pool: &SqlitePool,
+        folder_id: &str,
+        root_id: &str,
+        parent_id: Option<&str>,
+        name: &str,
+        status: &str,
+        key: &[u8],
+    ) {
+        sqlx::query(
+            "INSERT INTO folders (
+               id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);",
+        )
+        .bind(folder_id)
+        .bind(root_id)
+        .bind(parent_id)
+        .bind(name)
+        .bind("/secret/rel/path")
+        .bind(key)
+        .bind(key)
+        .bind(status)
+        .execute(pool)
+        .await
+        .expect("insert folder");
+    }
+
+    #[tokio::test]
+    async fn list_folders_excludes_missing_folders_and_counts_assets() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("folders_list.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "Root", "active").await;
+        // Synthetic root folder has name '' and parent_id NULL; mark it cleanly
+        sqlx::query("UPDATE folders SET name = '' WHERE id = 'froot';")
+            .execute(&pool)
+            .await
+            .expect("clear root folder name");
+
+        insert_folder_row(&pool, "fa", "r1", Some("froot"), "Trips", "present", b"fa").await;
+        insert_folder_row(&pool, "fb", "r1", Some("fa"), "2024", "present", b"fb").await;
+        insert_folder_row(
+            &pool,
+            "fc",
+            "r1",
+            Some("froot"),
+            "OfflineSub",
+            "inaccessible",
+            b"fc",
+        )
+        .await;
+        insert_folder_row(
+            &pool,
+            "fmiss",
+            "r1",
+            Some("fa"),
+            "Gone",
+            "missing",
+            b"fmiss",
+        )
+        .await;
+
+        insert_test_asset(
+            &pool, "r1", "fa", "f1", "a1", "p1.jpg", 100, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fb", "f2", "a2", "p2.jpg", 200, "present", "error",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fb", "f3", "a3", "p3.jpg", 300, "missing", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fc", "f4", "a4", "p4.jpg", 400, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fmiss", "f5", "a5", "p5.jpg", 500, "present", "present",
+        )
+        .await;
+
+        let listed = list_folders_impl(&pool, "r1").await.expect("list_folders");
+        let ids: Vec<&str> = listed.iter().map(|n| n.folder_id.as_str()).collect();
+        assert!(!ids.contains(&"froot"));
+        assert!(!ids.contains(&"fmiss"));
+        assert_eq!(listed.len(), 3);
+
+        let fa = listed.iter().find(|n| n.folder_id == "fa").expect("fa");
+        assert_eq!(fa.parent_id, None);
+        assert_eq!(fa.asset_count, 1);
+        assert_eq!(fa.subtree_count, 2);
+
+        let fb = listed.iter().find(|n| n.folder_id == "fb").expect("fb");
+        assert_eq!(fb.parent_id.as_deref(), Some("fa"));
+        assert_eq!(fb.asset_count, 1);
+        assert_eq!(fb.subtree_count, 1);
+
+        let fc = listed.iter().find(|n| n.folder_id == "fc").expect("fc");
+        assert_eq!(fc.asset_count, 1);
+        assert_eq!(fc.subtree_count, 1);
+
+        // Verify EXPLAIN of grouped counts query uses idx_files_folder
+        let mut conn = pool.acquire().await.expect("acquire");
+        let explain_sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::database::list_folders_grouped_counts_sql()
+        );
+        let plan_rows = sqlx::query(&explain_sql)
+            .bind("r1")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("explain grouped counts");
+        let details: Vec<String> = plan_rows
+            .iter()
+            .map(|r| r.try_get::<String, _>("detail").unwrap_or_default())
+            .collect();
+        assert!(
+            details.iter().any(|d| d.contains("idx_files_folder")),
+            "Grouped counts must use idx_files_folder, got: {details:?}"
+        );
+    }
+
+    #[test]
+    fn subtree_counts_handle_a_10000_deep_chain() {
+        let depth = 10_000usize;
+        let mut nodes = Vec::with_capacity(depth);
+        for i in 0..depth {
+            nodes.push(crate::database::FolderTreeNodeRecord {
+                folder_id: format!("fld_{i}"),
+                parent_id: if i == 0 {
+                    None
+                } else {
+                    Some(format!("fld_{}", i - 1))
+                },
+                name: format!("dir_{i}"),
+                asset_count: 1,
+                subtree_count: 0,
+            });
+        }
+        crate::database::compute_subtree_counts(&mut nodes);
+        assert_eq!(nodes[0].subtree_count, 10_000);
+        assert_eq!(nodes[depth - 1].subtree_count, 1);
+    }
+
+    #[tokio::test]
+    async fn list_folders_dto_contains_no_paths() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("folders_nopaths.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "Root", "active").await;
+        sqlx::query("UPDATE folders SET name = '' WHERE id = 'froot';")
+            .execute(&pool)
+            .await
+            .expect("clear root");
+        insert_folder_row(
+            &pool,
+            "fa",
+            "r1",
+            Some("froot"),
+            "Vacation",
+            "present",
+            b"fa",
+        )
+        .await;
+
+        let listed = list_folders_impl(&pool, "r1").await.expect("list_folders");
+        let json = serde_json::to_string(&listed).expect("serialize");
+        assert!(!json.contains("rel_path"));
+        assert!(!json.contains("relPath"));
+        assert!(!json.contains("path_native"));
+        assert!(!json.contains("secret"));
+        assert!(!json.contains('/'));
+        assert!(!json.contains('\\'));
+    }
+
+    #[test]
+    fn folder_filter_equals_brute_force_subtree() {
+        use proptest::prelude::*;
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+
+        let mut runner =
+            proptest::test_runner::TestRunner::new(proptest::test_runner::Config::with_cases(12));
+        let strategy = (
+            prop::collection::vec(0usize..24, 15..25),
+            prop::collection::vec((0usize..25, 1i64..6), 400..1100),
+            0usize..25,
+        );
+
+        runner
+            .run(&strategy, |(parent_choices, file_specs, target_idx)| {
+                rt.block_on(async {
+                    let temp = tempdir().expect("tempdir");
+                    let pool = init_pool(&temp.path().join("prop_tree.db"))
+                        .await
+                        .expect("init");
+                    create_test_root_and_folder(&pool, "r1", "froot", "Root", "active").await;
+                    sqlx::query("UPDATE folders SET name = '' WHERE id = 'froot';")
+                        .execute(&pool)
+                        .await
+                        .expect("clear root");
+
+                    // Build random tree of 3 to 5 levels with 25 folders
+                    let folder_count = parent_choices.len().max(5);
+                    let mut parents: Vec<Option<usize>> = vec![None; folder_count];
+                    let mut fids = Vec::with_capacity(folder_count);
+                    for i in 0..folder_count {
+                        let fid = format!("fld_{i:02}");
+                        fids.push(fid.clone());
+                        let pid = if i == 0 {
+                            None
+                        } else {
+                            // Ensure levels up to ~4-5 while staying acyclic (`parent < i`)
+                            let p = parent_choices[i] % i;
+                            parents[i] = Some(p);
+                            Some(fids[p].as_str())
+                        };
+                        let parent_bind = pid.unwrap_or("froot");
+                        insert_folder_row(
+                            &pool,
+                            &fid,
+                            "r1",
+                            Some(parent_bind),
+                            &format!("dir_{i}"),
+                            "present",
+                            fid.as_bytes(),
+                        )
+                        .await;
+                    }
+
+                    let target_folder_idx = target_idx % folder_count;
+                    // Brute-force set of all descendant folder indices of target_folder_idx
+                    let mut subtree_set = std::collections::HashSet::new();
+                    subtree_set.insert(target_folder_idx);
+                    let mut changed = true;
+                    while changed {
+                        changed = false;
+                        for (idx, p_opt) in parents.iter().enumerate() {
+                            if let Some(p) = p_opt {
+                                if subtree_set.contains(p) && subtree_set.insert(idx) {
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+
+                    let mut expected_items: Vec<(i64, String, String)> = Vec::new();
+                    let mut tx = pool.begin().await.expect("begin");
+                    for (i, (f_pick, mtime_bucket)) in file_specs.iter().enumerate() {
+                        let f_idx = f_pick % folder_count;
+                        let fid = format!("file_{i:04}");
+                        let aid = format!("asset_{i:04}");
+                        let name = format!("img_{i:04}.jpg");
+                        let key = i.to_be_bytes();
+                        let mtime = *mtime_bucket * 1000;
+                        sqlx::query(
+                            "INSERT INTO files (
+                               id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+                               size_bytes, modified_at_ms, status, created_in_catalog_at_ms, updated_at_ms
+                             ) VALUES (?, 'r1', ?, ?, 'jpg', ?, ?, ?, 1024, ?, 'present', 1000, 1000);",
+                        )
+                        .bind(&fid)
+                        .bind(&fids[f_idx])
+                        .bind(&name)
+                        .bind(&name)
+                        .bind(&key[..])
+                        .bind(&key[..])
+                        .bind(mtime)
+                        .execute(&mut *tx)
+                        .await
+                        .expect("insert file");
+
+                        sqlx::query(
+                            "INSERT INTO assets (
+                               id, kind, primary_file_id, format, is_favorite, status,
+                               created_in_catalog_at_ms, updated_at_ms
+                             ) VALUES (?, 'image', ?, 'jpeg', 0, 'present', 1000, 1000);",
+                        )
+                        .bind(&aid)
+                        .bind(&fid)
+                        .execute(&mut *tx)
+                        .await
+                        .expect("insert asset");
+
+                        if subtree_set.contains(&f_idx) {
+                            expected_items.push((mtime, fid, aid));
+                        }
+                    }
+                    tx.commit().await.expect("commit");
+
+                    expected_items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+                    let expected_ids: Vec<String> =
+                        expected_items.into_iter().map(|(_, _, aid)| aid).collect();
+
+                    let target_fid = &fids[target_folder_idx];
+                    let got_count = count_assets_impl(
+                        &pool,
+                        AssetFilterDto {
+                            root_id: None,
+                            folder_id: Some(target_fid.clone()),
+                        },
+                    )
+                    .await
+                    .expect("count");
+                    prop_assert_eq!(got_count, expected_ids.len() as i64);
+
+                    // Windows of 7 by offset cover every result exactly once in order
+                    let mut collected_7 = Vec::new();
+                    let mut off = 0i64;
+                    loop {
+                        let page = list_assets_impl(
+                            &pool,
+                            ListAssetsRequestDto {
+                                folder_id: Some(target_fid.clone()),
+                                offset: Some(off),
+                                limit: Some(7),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("page 7");
+                        if page.items.is_empty() {
+                            break;
+                        }
+                        off += page.items.len() as i64;
+                        collected_7.extend(page.items.into_iter().map(|it| it.asset_id));
+                    }
+                    prop_assert_eq!(&collected_7, &expected_ids);
+
+                    // Windows of 1000 by offset also cover every result once
+                    let mut collected_1000 = Vec::new();
+                    let mut off_big = 0i64;
+                    loop {
+                        let page = list_assets_impl(
+                            &pool,
+                            ListAssetsRequestDto {
+                                folder_id: Some(target_fid.clone()),
+                                offset: Some(off_big),
+                                limit: Some(1000),
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                        .expect("page 1000");
+                        if page.items.is_empty() {
+                            break;
+                        }
+                        off_big += page.items.len() as i64;
+                        collected_1000.extend(page.items.into_iter().map(|it| it.asset_id));
+                    }
+                    prop_assert_eq!(&collected_1000, &expected_ids);
+                    Ok(())
+                })?;
+                Ok(())
+            })
+            .expect("proptest folder_filter_equals_brute_force_subtree");
+    }
+
+    #[tokio::test]
+    async fn folder_filter_unknown_folder_is_empty_not_error() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("unknown_folder.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "Root", "active").await;
+        insert_folder_row(
+            &pool,
+            "fmiss",
+            "r1",
+            Some("froot"),
+            "Gone",
+            "missing",
+            b"fm",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fmiss", "f1", "a1", "p.jpg", 100, "present", "present",
+        )
+        .await;
+
+        for fid in ["nonexistent_folder", "fmiss"] {
+            let cnt = count_assets_impl(
+                &pool,
+                AssetFilterDto {
+                    root_id: None,
+                    folder_id: Some(fid.to_string()),
+                },
+            )
+            .await
+            .expect("unknown folder count must succeed with 0");
+            assert_eq!(cnt, 0);
+
+            let page = list_assets_impl(
+                &pool,
+                ListAssetsRequestDto {
+                    folder_id: Some(fid.to_string()),
+                    offset: Some(0),
+                    limit: Some(200),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("unknown folder list must succeed empty");
+            assert!(page.items.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_filter_small_folder_in_100k_uses_a_folder_index() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("small_in_100k.db"))
+            .await
+            .expect("init");
+        let mut conn = pool.acquire().await.expect("acquire");
+
+        for shape in [
+            crate::database::FolderQueryShape::DirectFolder,
+            crate::database::FolderQueryShape::SmallSubtree,
+        ] {
+            let plan_sql = format!(
+                "EXPLAIN QUERY PLAN {}",
+                crate::database::list_assets_folder_query_sql(shape, false, true)
+            );
+            let rows = sqlx::query(&plan_sql)
+                .bind("f_small")
+                .bind(200i64)
+                .bind(0i64)
+                .fetch_all(&mut *conn)
+                .await
+                .expect("explain");
+            let details: Vec<String> = rows
+                .iter()
+                .map(|r| r.try_get::<String, _>("detail").unwrap_or_default())
+                .collect();
+            assert!(
+                details
+                    .iter()
+                    .any(|d| d.contains("SEARCH f USING INDEX idx_files_folder")),
+                "Small folder shape {shape:?} must SEARCH f through folder index, got: {details:?}"
+            );
+            assert!(
+                !details.iter().any(|d| d.contains("SCAN f")),
+                "Small folder shape {shape:?} must never SCAN files, got: {details:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_filter_wins_over_root_filter() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("folder_wins.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot1", "R1", "active").await;
+        create_test_root_and_folder(&pool, "r2", "froot2", "R2", "active").await;
+        insert_folder_row(&pool, "f1a", "r1", Some("froot1"), "Sub", "present", b"f1a").await;
+        insert_test_asset(
+            &pool, "r1", "f1a", "f1", "a1", "1.jpg", 100, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r2", "froot2", "f2", "a2", "2.jpg", 200, "present", "present",
+        )
+        .await;
+
+        // Pass rootId="r2" AND folderId="f1a": folderId must win.
+        let cnt = count_assets_impl(
+            &pool,
+            AssetFilterDto {
+                root_id: Some("r2".to_string()),
+                folder_id: Some("f1a".to_string()),
+            },
+        )
+        .await
+        .expect("count");
+        assert_eq!(cnt, 1);
+
+        let page = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                root_id: Some("r2".to_string()),
+                folder_id: Some("f1a".to_string()),
+                offset: Some(0),
+                limit: Some(200),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list");
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].asset_id, "a1");
+    }
+
+    #[tokio::test]
+    async fn count_assets_with_folder_matches_listed_total() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("count_folder.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        insert_folder_row(&pool, "fa", "r1", Some("froot"), "A", "present", b"fa").await;
+        insert_folder_row(&pool, "fb", "r1", Some("fa"), "B", "present", b"fb").await;
+        insert_folder_row(&pool, "fc", "r1", Some("froot"), "C", "present", b"fc").await;
+
+        insert_test_asset(
+            &pool, "r1", "fa", "f1", "a1", "1.jpg", 100, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fb", "f2", "a2", "2.jpg", 200, "present", "error",
+        )
+        .await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "fb",
+            "f3",
+            "a3",
+            "3.jpg",
+            300,
+            "inaccessible",
+            "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fb", "f4", "a4", "4.jpg", 400, "missing", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "fc", "f5", "a5", "5.jpg", 500, "present", "present",
+        )
+        .await;
+
+        let cnt = count_assets_impl(
+            &pool,
+            AssetFilterDto {
+                root_id: None,
+                folder_id: Some("fa".to_string()),
+            },
+        )
+        .await
+        .expect("count");
+        let listed = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                folder_id: Some("fa".to_string()),
+                offset: Some(0),
+                limit: Some(200),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list");
+        assert_eq!(cnt, 3);
+        assert_eq!(cnt, listed.items.len() as i64);
     }
 }

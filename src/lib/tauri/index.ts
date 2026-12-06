@@ -23,6 +23,8 @@ import {
   type ThumbnailStats,
   CacheInfoSchema,
   type CacheInfo,
+  FolderTreeNodeSchema,
+  type FolderTreeNode,
   StartScanResultSchema,
   type StartScanResult,
   ScanEventSchema,
@@ -215,4 +217,13 @@ export async function getCacheInfo(): Promise<CommandResult<CacheInfo>> {
  */
 export async function setCacheCap(capBytes: number): Promise<CommandResult<CacheInfo>> {
   return invokeCommand("set_cache_cap", { capBytes }, CacheInfoSchema);
+}
+
+/**
+ * Lists non-missing folders for one library root with direct and recursive subtree counts.
+ */
+export async function listFolders(
+  rootId: string,
+): Promise<CommandResult<FolderTreeNode[]>> {
+  return invokeCommand("list_folders", { rootId }, z.array(FolderTreeNodeSchema));
 }
