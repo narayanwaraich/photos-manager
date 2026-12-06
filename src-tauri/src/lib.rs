@@ -146,6 +146,8 @@ pub fn run() {
             commands::get_asset,
             commands::set_wanted_thumbnails,
             commands::get_thumbnail_stats,
+            commands::get_cache_info,
+            commands::set_cache_cap,
         ])
         // Register asynchronous custom URI scheme protocol for on-demand derivatives (spec §7.2, TASK-2A l)
         // macOS: asset-thumb://localhost/<asset_id>/<kind>[?v=<version>]
@@ -270,6 +272,19 @@ pub fn run() {
                         Some(std::sync::Arc::clone(&watcher_manager)),
                     ));
                     let protected_ctx = library::ProtectedContext::from_environment(&app_data_dir);
+                    let cache_svc = std::sync::Arc::clone(&derivative_service);
+                    tauri::async_runtime::spawn(async move {
+                        let _ = cache_svc.backfill_derivative_sizes().await;
+                        let _ = cache_svc.evict_if_over_cap(true).await;
+                        let mut interval = tokio::time::interval(
+                            image_pipeline::derivatives::TOUCH_FLUSH_INTERVAL,
+                        );
+                        interval.tick().await;
+                        loop {
+                            interval.tick().await;
+                            cache_svc.flush_touches_if_due().await;
+                        }
+                    });
                     app.manage(protected_ctx);
                     app.manage(pool.clone());
                     app.manage(derivative_service);
@@ -298,19 +313,35 @@ pub fn run() {
             }
         });
 
-    if let Err(err) = builder.run(tauri::generate_context!()) {
-        eprintln!("runtime error [internal]: {err}");
-        let description = format!(
-            "{}\n\nError code: internal",
-            commands::error::fixed_message_for_code("internal")
-        );
-        let _ = rfd::MessageDialog::new()
-            .set_level(rfd::MessageLevel::Error)
-            .set_title("Photos Manager — Error")
-            .set_description(description)
-            .set_buttons(rfd::MessageButtons::Ok)
-            .show();
-        std::process::exit(1);
+    match builder.build(tauri::generate_context!()) {
+        Ok(app) => {
+            app.run(|app_handle, event| {
+                if let tauri::RunEvent::Exit = event {
+                    if let Some(svc) = app_handle
+                        .try_state::<std::sync::Arc<image_pipeline::derivatives::DerivativeService>>()
+                    {
+                        let svc_clone = std::sync::Arc::clone(svc.inner());
+                        tauri::async_runtime::block_on(async move {
+                            let _ = svc_clone.flush_touches_now().await;
+                        });
+                    }
+                }
+            });
+        }
+        Err(err) => {
+            eprintln!("runtime error [internal]: {err}");
+            let description = format!(
+                "{}\n\nError code: internal",
+                commands::error::fixed_message_for_code("internal")
+            );
+            let _ = rfd::MessageDialog::new()
+                .set_level(rfd::MessageLevel::Error)
+                .set_title("Photos Manager — Error")
+                .set_description(description)
+                .set_buttons(rfd::MessageButtons::Ok)
+                .show();
+            std::process::exit(1);
+        }
     }
 }
 

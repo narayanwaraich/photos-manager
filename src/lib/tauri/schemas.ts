@@ -218,3 +218,10 @@ export const ThumbnailStatsSchema = z.object({
 });
 
 export type ThumbnailStats = z.infer<typeof ThumbnailStatsSchema>;
+
+export const CacheInfoSchema = z.object({
+  usedBytes: z.number().int().nonnegative(),
+  capBytes: z.number().int().positive(),
+});
+
+export type CacheInfo = z.infer<typeof CacheInfoSchema>;

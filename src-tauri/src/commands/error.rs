@@ -83,7 +83,7 @@ pub fn fixed_message_for_code(code: &str) -> &'static str {
             "The photo catalogue was created on a different operating system and cannot be opened directly."
         }
         "not_found" => "The requested entity was not found in the catalogue.",
-        "size_out_of_range" => "The file size exceeds the maximum supported 63-bit range.",
+        "size_out_of_range" => "The requested size is outside the supported range.",
         "database" => "A database error occurred.",
         "database_migration" => "A database migration error occurred.",
         "path_not_unicode" => "The path contains invalid Unicode or an unpaired surrogate.",

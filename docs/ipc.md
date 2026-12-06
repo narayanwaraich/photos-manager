@@ -142,9 +142,14 @@ Tagged discriminated union on the `kind` field:
     - **Queue ordering:** (1) `preview` requests (newest first), (2) `thumb_grid` requests that arrived after the latest wanted set and are not in it yet (newest first), (3) `thumb_grid` requests in the latest wanted set by list position.
     - **Drops:** Unstarted `thumb_grid` generations that arrived before/at the latest wanted set and are absent from it are dropped immediately with `503 Service Unavailable` (never marked `error`, never cached). Started generations finish and are cached; `preview` requests are never dropped.
 
-### Honest Limits (TASK-2A / TASK-2B A2)
+- **Cache size cap & LRU eviction (TASK-2B B n–r):**
+  - `get_cache_info() -> Result<{ usedBytes, capBytes }, IpcError>` and `set_cache_cap({ capBytes }) -> Result<{ usedBytes, capBytes }, IpcError>`.
+  - Decimal units: default cap `5_000_000_000` (5 GB); accepted range `20_000_000..=1_000_000_000_000` (out-of-range returns `size_out_of_range`).
+  - Last-use timestamps are batched in memory and flushed in one transaction at most every 30 s, before eviction, and on clean exit.
+  - Eviction removes least recently used derivatives (`last_used_at_ms`, `id`) down to 90% of cap, skipping rows used in the last 60 s and keys in flight, deleting the file first and then the DB row (never touching paths outside `<cache_dir>/derivatives/`). Evicting a thumbnail of an on-screen tile simply causes it to be regenerated on the next request.
+
+### Honest Limits (TASK-2A / TASK-2B A2–B)
 
 - **No background pre-generation job:** Thumbnails are generated only when requested by the grid or viewer; there is still no background pre-generation job.
 - **First view speed:** The first view of a large uncached folder generates visible tiles on demand; subsequent views serve directly from cache.
-- **No cache size cap yet:** Cache size cap and LRU eviction come in Commit 3 (Theme B).
-- **UI scope:** Offset windowing (`count_assets` + `list_assets(offset)`) and debounced wanted sets (`set_wanted_thumbnails`) are active; folder tree, arrow-key navigation, and RAW previews follow in Commits 4–5.
+- **UI scope:** Offset windowing, priority wanted sets, and cache cap eviction are active; folder tree, arrow-key navigation, and RAW previews follow in Commits 4–5.

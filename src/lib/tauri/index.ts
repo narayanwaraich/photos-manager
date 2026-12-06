@@ -21,6 +21,8 @@ import {
   type AssetDetail,
   ThumbnailStatsSchema,
   type ThumbnailStats,
+  CacheInfoSchema,
+  type CacheInfo,
   StartScanResultSchema,
   type StartScanResult,
   ScanEventSchema,
@@ -199,4 +201,18 @@ export async function setWantedThumbnails(
  */
 export async function getThumbnailStats(): Promise<CommandResult<ThumbnailStats>> {
   return invokeCommand("get_thumbnail_stats", undefined, ThumbnailStatsSchema);
+}
+
+/**
+ * Reads thumbnail cache usage and configured cap in decimal bytes.
+ */
+export async function getCacheInfo(): Promise<CommandResult<CacheInfo>> {
+  return invokeCommand("get_cache_info", undefined, CacheInfoSchema);
+}
+
+/**
+ * Updates the thumbnail cache cap (20 MB ..= 1 TB decimal) and triggers eviction if over cap.
+ */
+export async function setCacheCap(capBytes: number): Promise<CommandResult<CacheInfo>> {
+  return invokeCommand("set_cache_cap", { capBytes }, CacheInfoSchema);
 }

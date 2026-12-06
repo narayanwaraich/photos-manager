@@ -81,6 +81,57 @@ pub const AUTO_SCAN_SETTING_KEY: &str = "auto_scan";
 /// Key in `app_settings` for the startup decoder capability signature (TASK-2A R11b, D46).
 pub const DECODER_SIGNATURE_SETTING_KEY: &str = "decoder_signature";
 
+/// Key in `app_settings` for the thumbnail cache size cap in decimal bytes (TASK-2B B p).
+pub const CACHE_CAP_BYTES_SETTING_KEY: &str = "cache_cap_bytes";
+pub const DEFAULT_CACHE_CAP_BYTES: i64 = 5_000_000_000;
+pub const MIN_CACHE_CAP_BYTES: i64 = 20_000_000;
+pub const MAX_CACHE_CAP_BYTES: i64 = 1_000_000_000_000;
+
+/// Reads `cache_cap_bytes` from `app_settings`, defaulting to 5 GB (5,000,000,000 bytes).
+pub async fn get_cache_cap_bytes(conn: &mut SqliteConnection) -> Result<i64, CatalogueError> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT value_json FROM app_settings WHERE key = ?;")
+            .bind(CACHE_CAP_BYTES_SETTING_KEY)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+    match row {
+        Some((value_json,)) => {
+            let val = serde_json::from_str::<i64>(&value_json)
+                .map_err(|_| CatalogueError::InvalidEnum("cache_cap_bytes".to_string()))?;
+            if (MIN_CACHE_CAP_BYTES..=MAX_CACHE_CAP_BYTES).contains(&val) {
+                Ok(val)
+            } else {
+                Ok(DEFAULT_CACHE_CAP_BYTES)
+            }
+        }
+        None => Ok(DEFAULT_CACHE_CAP_BYTES),
+    }
+}
+
+/// Validates and persists `cache_cap_bytes` (`20_000_000..=1_000_000_000_000`) into `app_settings`.
+pub async fn set_cache_cap_bytes(
+    conn: &mut SqliteConnection,
+    cap_bytes: i64,
+    now_ms: i64,
+) -> Result<i64, CatalogueError> {
+    if !(MIN_CACHE_CAP_BYTES..=MAX_CACHE_CAP_BYTES).contains(&cap_bytes) {
+        let size_u64 = u64::try_from(cap_bytes).unwrap_or(u64::MAX);
+        return Err(CatalogueError::SizeOutOfRange { size: size_u64 });
+    }
+    let value_json = cap_bytes.to_string();
+    sqlx::query(
+        "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms;",
+    )
+    .bind(CACHE_CAP_BYTES_SETTING_KEY)
+    .bind(value_json)
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(cap_bytes)
+}
+
 /// Compares `current_signature` against the stored `decoder_signature` in `app_settings`.
 /// If `current_signature` is `None` (unknown probe outcome), does nothing and returns `Ok(false)`.
 /// If none is stored or the stored signature differs, resets `assets.status = 'error'` to
@@ -1588,7 +1639,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 6, "6 migrations must be successfully applied");
+        assert_eq!(count_row.0, 7, "7 migrations must be successfully applied");
 
         // 2. Verify jobs table exists
         let table_row: Option<(String,)> = sqlx::query_as(
@@ -1804,7 +1855,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 6, "Migration 6 must be applied");
+        assert_eq!(count_row.0, 7, "Migration 7 must be applied");
 
         let table_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'derivatives';",
@@ -1823,6 +1874,40 @@ mod tests {
         assert_eq!(idx_exists.0, 1);
 
         // Verify unique constraint on (asset_id, kind) provides leftmost index on asset_id
+        assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn cache_migration_applies_and_guard_test_passes() {
+        let temp_dir = tempdir().expect("tempdir");
+        let db_path = temp_dir.path().join("cache_migration.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+        let mut conn = pool.acquire().await.expect("acquire");
+
+        let count_row: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1;")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("count migrations");
+        assert_eq!(count_row.0, 7, "Migration 7 must be applied");
+
+        let idx_exists: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_derivatives_last_used';",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("check idx_derivatives_last_used");
+        assert_eq!(idx_exists.0, 1);
+
+        let col_rows: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_table_info('derivatives');")
+                .fetch_all(&mut *conn)
+                .await
+                .expect("pragma_table_info");
+        let cols: Vec<&str> = col_rows.iter().map(|(n,)| n.as_str()).collect();
+        assert!(cols.contains(&"size_bytes"));
+        assert!(cols.contains(&"last_used_at_ms"));
+
         assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
     }
 

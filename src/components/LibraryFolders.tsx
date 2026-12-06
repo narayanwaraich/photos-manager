@@ -9,10 +9,14 @@ import {
   cancelScan,
   getAutoScan,
   setAutoScan,
+  getCacheInfo,
+  setCacheCap,
+  type CacheInfo,
   type RootSummary,
   type RemoveRootPreview,
   type ScanEvent,
 } from "../lib/tauri";
+import { cacheText } from "../lib/cacheText";
 import {
   AUTO_SCAN_CANCELLED_BODY,
   AUTO_SCAN_CHECKBOX_LABEL,
@@ -69,6 +73,11 @@ export function LibraryFolders({
   const [latestWarnings, setLatestWarnings] = useState<string[]>([]);
   const [autoScan, setAutoScanState] = useState(false);
   const [savingAutoScan, setSavingAutoScan] = useState(false);
+  const [cacheInfo, setCacheInfo] = useState<CacheInfo>({
+    usedBytes: 0,
+    capBytes: 5_000_000_000,
+  });
+  const [savingCacheCap, setSavingCacheCap] = useState(false);
 
   // Count-and-confirm removal state (spec §3.5, Decision h)
   const [previewingRootId, setPreviewingRootId] = useState<string | null>(null);
@@ -103,8 +112,16 @@ export function LibraryFolders({
     }
   }, [onRootsUpdated]);
 
+  const fetchCacheInfo = useCallback(async () => {
+    const res = await getCacheInfo();
+    if (res.status === "ok") {
+      setCacheInfo(res.data);
+    }
+  }, []);
+
   useEffect(() => {
     void fetchRoots();
+    void fetchCacheInfo();
     void getAutoScan().then((res) => {
       if (res.status === "ok") {
         setAutoScanState(res.data);
@@ -112,7 +129,7 @@ export function LibraryFolders({
         setGeneralError(res.error.message);
       }
     });
-  }, [fetchRoots]);
+  }, [fetchRoots, fetchCacheInfo]);
 
   // Visible-only periodic refresh (5 s while visible, 2 s while a scan is active; paused when window is hidden/backgrounded).
   useEffect(() => {
@@ -125,6 +142,7 @@ export function LibraryFolders({
       timer = setInterval(() => {
         if (document.visibilityState === "visible") {
           void fetchRoots({ quiet: true });
+          void fetchCacheInfo();
         }
       }, intervalMs);
     };
@@ -139,6 +157,7 @@ export function LibraryFolders({
     const handleVisibilityChange = () => {
       if (document.visibilityState === "visible") {
         void fetchRoots({ quiet: true });
+        void fetchCacheInfo();
         startPolling();
       } else {
         stopPolling();
@@ -153,7 +172,19 @@ export function LibraryFolders({
       stopPolling();
       document.removeEventListener("visibilitychange", handleVisibilityChange);
     };
-  }, [roots, fetchRoots]);
+  }, [roots, fetchRoots, fetchCacheInfo]);
+
+  const handleChangeCacheCap = async (nextCapBytes: number) => {
+    setSavingCacheCap(true);
+    setGeneralError(null);
+    const res = await setCacheCap(nextCapBytes);
+    setSavingCacheCap(false);
+    if (res.status === "ok") {
+      setCacheInfo(res.data);
+    } else {
+      setGeneralError(res.error.message);
+    }
+  };
 
   const handleToggleAutoScan = async (enabled: boolean) => {
     setSavingAutoScan(true);
@@ -978,6 +1009,48 @@ export function LibraryFolders({
           })}
         </div>
       )}
+
+      <div
+        style={{
+          marginTop: "0.75rem",
+          paddingTop: "0.75rem",
+          borderTop: "1px solid #e2e8f0",
+          display: "flex",
+          alignItems: "center",
+          gap: "0.75rem",
+          flexWrap: "wrap",
+          fontSize: "0.9rem",
+          color: "#334155",
+        }}
+      >
+        <span>
+          Thumbnail cache:{" "}
+          <strong>{cacheText(cacheInfo.usedBytes, cacheInfo.capBytes)}</strong>
+        </span>
+        <label style={{ display: "flex", alignItems: "center", gap: "0.4rem" }}>
+          <span>Limit:</span>
+          <select
+            aria-label="Thumbnail cache limit"
+            value={cacheInfo.capBytes}
+            disabled={savingCacheCap}
+            onChange={(e) => void handleChangeCacheCap(Number(e.target.value))}
+            style={{
+              padding: "0.25rem 0.5rem",
+              border: "1px solid #94a3b8",
+              borderRadius: "4px",
+              backgroundColor: "#ffffff",
+              color: "#0f172a",
+            }}
+          >
+            {import.meta.env.DEV && <option value={50_000_000}>50 MB (dev)</option>}
+            <option value={1_000_000_000}>1 GB</option>
+            <option value={2_000_000_000}>2 GB</option>
+            <option value={5_000_000_000}>5 GB</option>
+            <option value={10_000_000_000}>10 GB</option>
+            <option value={20_000_000_000}>20 GB</option>
+          </select>
+        </label>
+      </div>
     </section>
   );
 }
