@@ -19,6 +19,8 @@ import {
   type ListAssetsResponse,
   AssetDetailSchema,
   type AssetDetail,
+  ThumbnailStatsSchema,
+  type ThumbnailStats,
   StartScanResultSchema,
   type StartScanResult,
   ScanEventSchema,
@@ -180,4 +182,21 @@ export async function listAssets(
  */
 export async function getAsset(assetId: string): Promise<CommandResult<AssetDetail>> {
   return invokeCommand("get_asset", { assetId }, AssetDetailSchema);
+}
+
+/**
+ * Updates the in-memory wanted thumbnail priority list (at most 600 asset IDs).
+ */
+export async function setWantedThumbnails(
+  seq: number,
+  ids: string[],
+): Promise<CommandResult<null>> {
+  return invokeCommand("set_wanted_thumbnails", { seq, ids }, z.null());
+}
+
+/**
+ * Reads numeric thumbnail queue counters (dev strip / diagnostics; zero paths or IDs).
+ */
+export async function getThumbnailStats(): Promise<CommandResult<ThumbnailStats>> {
+  return invokeCommand("get_thumbnail_stats", undefined, ThumbnailStatsSchema);
 }

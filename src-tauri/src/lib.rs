@@ -144,6 +144,8 @@ pub fn run() {
             commands::count_assets,
             commands::list_assets,
             commands::get_asset,
+            commands::set_wanted_thumbnails,
+            commands::get_thumbnail_stats,
         ])
         // Register asynchronous custom URI scheme protocol for on-demand derivatives (spec §7.2, TASK-2A l)
         // macOS: asset-thumb://localhost/<asset_id>/<kind>[?v=<version>]

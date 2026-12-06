@@ -206,3 +206,15 @@ export const AssetDetailSchema = z.object({
 });
 
 export type AssetDetail = z.infer<typeof AssetDetailSchema>;
+
+export const ThumbnailStatsSchema = z.object({
+  requested: z.number().int().nonnegative(),
+  started: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  dropped: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  queuedNow: z.number().int().nonnegative(),
+  queuedMax: z.number().int().nonnegative(),
+});
+
+export type ThumbnailStats = z.infer<typeof ThumbnailStatsSchema>;

@@ -1,10 +1,11 @@
+use serde::Serialize;
 use sqlx::SqlitePool;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::watch;
 
 use crate::database::{
     get_asset_for_derivative, get_derivative, mark_asset_error, now_ms,
@@ -12,11 +13,14 @@ use crate::database::{
 };
 use crate::domain::{AssetId, AssetStatus, CatalogueError, FileStatus, RootStatus};
 use crate::filesystem::blob_to_native;
+use crate::image_pipeline::queue::GenerationQueue;
 use crate::image_pipeline::{
     DerivativeGenError, DerivativeKind, ImageProcessor, ThumbnailGenOptions, PROCESSOR_VERSION,
 };
 
-pub const GENERATION_CONCURRENCY_LIMIT: usize = 2;
+// Shipped worker count from A2(k) benchmark on 2-6 MB JPEGs (V1: 1w=37.55/s, 2w=74.48/s, 4w=133.89/s;
+// smallest count >= 90% of best 133.89/s is 4).
+pub const GENERATION_CONCURRENCY_LIMIT: usize = 4;
 pub const GENERATION_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// HTTP-level outcome for `asset-thumb` protocol error cases (always empty body).
@@ -149,30 +153,65 @@ fn success_webp_response(bytes: Vec<u8>, is_head: bool) -> http::Response<Vec<u8
 }
 
 type InFlightSender = watch::Sender<Option<Result<Vec<u8>, ProtocolError>>>;
+type InFlightReceiver = watch::Receiver<Option<Result<Vec<u8>, ProtocolError>>>;
 
-/// Coordinates on-demand derivative lookup, single-flight deduplication,
-/// bounded concurrency, timeout handling, and atomic cache writes (TASK-2A f-k).
-pub struct DerivativeService {
+/// Numeric counters exposed by `get_thumbnail_stats` (TASK-2B A2 j; zero paths or IDs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThumbnailStats {
+    pub requested: u64,
+    pub started: u64,
+    pub completed: u64,
+    pub dropped: u64,
+    pub failed: u64,
+    pub queued_now: u64,
+    pub queued_max: u64,
+}
+
+struct PendingJob {
+    tx: InFlightSender,
+    orig_path: PathBuf,
+    abs_path: PathBuf,
+    rel_path: String,
+    fingerprint: String,
+}
+
+struct SchedulerState {
+    queue: GenerationQueue,
+    pending: HashMap<(AssetId, DerivativeKind), PendingJob>,
+    in_flight: HashMap<(AssetId, DerivativeKind), InFlightSender>,
+    active_workers: usize,
+    max_workers: usize,
+    stats: ThumbnailStats,
+}
+
+struct SchedulerShared {
     pool: SqlitePool,
-    cache_dir: PathBuf,
     processor: Arc<dyn ImageProcessor>,
-    semaphore: Arc<Semaphore>,
-    in_flight: Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightSender>>>,
+    state: Mutex<SchedulerState>,
     generation_timeout: Duration,
     processor_version: i64,
 }
 
+/// Coordinates on-demand derivative lookup, single-flight deduplication,
+/// priority scheduling with wanted-set drops, bounded workers, timeout handling,
+/// and atomic cache writes (TASK-2A f-k, TASK-2B A2 f-k).
+pub struct DerivativeService {
+    pool: SqlitePool,
+    cache_dir: PathBuf,
+    shared: Arc<SchedulerShared>,
+}
+
 impl DerivativeService {
     pub fn new(pool: SqlitePool, cache_dir: PathBuf, processor: Arc<dyn ImageProcessor>) -> Self {
-        Self {
+        Self::new_with_workers(
             pool,
             cache_dir,
             processor,
-            semaphore: Arc::new(Semaphore::new(GENERATION_CONCURRENCY_LIMIT)),
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
-            generation_timeout: GENERATION_TIMEOUT,
-            processor_version: PROCESSOR_VERSION,
-        }
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        )
     }
 
     #[cfg(test)]
@@ -183,28 +222,105 @@ impl DerivativeService {
         generation_timeout: Duration,
         processor_version: i64,
     ) -> Self {
-        Self {
+        Self::new_with_workers(
             pool,
             cache_dir,
             processor,
-            semaphore: Arc::new(Semaphore::new(GENERATION_CONCURRENCY_LIMIT)),
-            in_flight: Arc::new(Mutex::new(HashMap::new())),
             generation_timeout,
             processor_version,
+            GENERATION_CONCURRENCY_LIMIT,
+        )
+    }
+
+    pub fn new_with_workers(
+        pool: SqlitePool,
+        cache_dir: PathBuf,
+        processor: Arc<dyn ImageProcessor>,
+        generation_timeout: Duration,
+        processor_version: i64,
+        max_workers: usize,
+    ) -> Self {
+        let shared = Arc::new(SchedulerShared {
+            pool: pool.clone(),
+            processor,
+            state: Mutex::new(SchedulerState {
+                queue: GenerationQueue::new(),
+                pending: HashMap::new(),
+                in_flight: HashMap::new(),
+                active_workers: 0,
+                max_workers: max_workers.max(1),
+                stats: ThumbnailStats::default(),
+            }),
+            generation_timeout,
+            processor_version,
+        });
+        Self {
+            pool,
+            cache_dir,
+            shared,
         }
     }
 
     #[cfg(test)]
     pub fn available_permits(&self) -> usize {
-        self.semaphore.available_permits()
+        let guard = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.max_workers.saturating_sub(guard.active_workers)
     }
 
     #[cfg(test)]
     pub fn in_flight_len(&self) -> usize {
-        self.in_flight
+        self.shared
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .in_flight
             .len()
+    }
+
+    /// Updates the in-memory wanted set and immediately drops unstarted `thumb_grid` items
+    /// that arrived before this set and are no longer in it (503 to waiters).
+    pub fn set_wanted_thumbnails(&self, seq: u64, ids: Vec<AssetId>) {
+        let mut dropped_senders = Vec::new();
+        {
+            let mut state = self
+                .shared
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let res = state.queue.apply_wanted(seq, &ids);
+            if !res.applied {
+                return;
+            }
+            for key in res.dropped {
+                state.pending.remove(&key);
+                if let Some(tx) = state.in_flight.remove(&key) {
+                    dropped_senders.push(tx);
+                }
+                state.stats.dropped += 1;
+            }
+            state.stats.queued_now = state.queue.len() as u64;
+        }
+
+        // Notify dropped waiters outside the scheduler lock.
+        for tx in dropped_senders {
+            let _ = tx.send(Some(Err(ProtocolError::ServiceUnavailable)));
+        }
+    }
+
+    /// Returns a snapshot of thumbnail queue counters (numbers only).
+    pub fn get_thumbnail_stats(&self) -> ThumbnailStats {
+        let state = self
+            .shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stats = state.stats;
+        stats.queued_now = state.queue.len() as u64;
+        stats
     }
 
     pub async fn get_or_generate(
@@ -258,7 +374,7 @@ impl DerivativeService {
         // 2. Serve a fresh cached derivative even when the root is offline (TASK-2A j).
         if let Some(row) = deriv_opt {
             if row.source_fingerprint == fingerprint
-                && row.processor_version == self.processor_version
+                && row.processor_version == self.shared.processor_version
             {
                 if let Ok(bytes) = tokio::fs::read(&abs_path).await {
                     if !bytes.is_empty() {
@@ -276,86 +392,86 @@ impl DerivativeService {
         let orig_path =
             blob_to_native(&src.root_path_native).join(blob_to_native(&src.file_rel_path_native));
 
-        // 4. Single-flight deduplication per (asset_id, kind).
-        // Generation runs in a detached task so aborting one requester does not cancel work
-        // for other concurrent requesters or leave the cache half-done.
+        // 4. Single-flight deduplication and priority queue scheduling per (asset_id, kind).
         let key = (asset_id.clone(), kind);
-        let mut rx = {
-            let mut guard = self
-                .in_flight
+        let (tx_for_guard, rx) = {
+            let mut state = self
+                .shared
+                .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(existing_tx) = guard.get(&key) {
-                existing_tx.subscribe()
+            if let Some(existing_tx) = state.in_flight.get(&key) {
+                (existing_tx.clone(), existing_tx.subscribe())
             } else {
                 let (tx, rx) = watch::channel(None);
-                guard.insert(key.clone(), tx.clone());
-
-                let pool = self.pool.clone();
-                let processor = Arc::clone(&self.processor);
-                let semaphore = Arc::clone(&self.semaphore);
-                let in_flight = Arc::clone(&self.in_flight);
-                let timeout = self.generation_timeout;
-                let processor_version = self.processor_version;
-                let spawned_key = key.clone();
-
-                tokio::spawn(async move {
-                    struct CleanupGuard {
-                        key: (AssetId, DerivativeKind),
-                        in_flight: Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightSender>>>,
-                        tx: InFlightSender,
-                        sent: bool,
-                    }
-                    impl Drop for CleanupGuard {
-                        fn drop(&mut self) {
-                            let mut guard = self
-                                .in_flight
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if guard
-                                .get(&self.key)
-                                .is_some_and(|cur| cur.same_channel(&self.tx))
-                            {
-                                guard.remove(&self.key);
-                            }
-                            if !self.sent {
-                                let _ = self.tx.send(Some(Err(ProtocolError::NotFound)));
-                            }
-                        }
-                    }
-
-                    let mut cleanup = CleanupGuard {
-                        key: spawned_key.clone(),
-                        in_flight: Arc::clone(&in_flight),
-                        tx,
-                        sent: false,
-                    };
-
-                    let res = run_generation_task(
-                        &pool,
-                        processor,
-                        semaphore,
-                        &in_flight,
-                        &cleanup.tx,
-                        timeout,
-                        processor_version,
-                        &spawned_key,
+                state.in_flight.insert(key.clone(), tx.clone());
+                state.pending.insert(
+                    key.clone(),
+                    PendingJob {
+                        tx: tx.clone(),
                         orig_path,
                         abs_path,
                         rel_path,
                         fingerprint,
-                    )
-                    .await;
-
-                    let _ = cleanup.tx.send(Some(res));
-                    cleanup.sent = true;
-                });
-
-                rx
+                    },
+                );
+                state.queue.enqueue(key.clone());
+                state.stats.requested += 1;
+                let qlen = state.queue.len() as u64;
+                state.stats.queued_now = qlen;
+                state.stats.queued_max = state.stats.queued_max.max(qlen);
+                let runtime = tokio::runtime::Handle::current();
+                try_dispatch_locked(&self.shared, &mut state, &runtime);
+                (tx, rx)
             }
         };
 
-        let waited = rx.wait_for(|opt| opt.is_some()).await;
+        // If every waiter drops while the key is still queued (unstarted), drop it cleanly (R12).
+        struct WaiterDropGuard {
+            shared: Arc<SchedulerShared>,
+            key: (AssetId, DerivativeKind),
+            tx: InFlightSender,
+            rx: Option<InFlightReceiver>,
+        }
+        impl Drop for WaiterDropGuard {
+            fn drop(&mut self) {
+                // Drop `rx` first so `tx.receiver_count()` reflects remaining waiters accurately.
+                drop(self.rx.take());
+                if self.tx.receiver_count() == 0 {
+                    let mut state = self
+                        .shared
+                        .state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(pending) = state.pending.get(&self.key) {
+                        if pending.tx.same_channel(&self.tx) {
+                            state.queue.remove(&self.key);
+                            state.pending.remove(&self.key);
+                            if state
+                                .in_flight
+                                .get(&self.key)
+                                .is_some_and(|cur| cur.same_channel(&self.tx))
+                            {
+                                state.in_flight.remove(&self.key);
+                            }
+                            state.stats.queued_now = state.queue.len() as u64;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut waiter = WaiterDropGuard {
+            shared: Arc::clone(&self.shared),
+            key,
+            tx: tx_for_guard,
+            rx: Some(rx),
+        };
+
+        let Some(rx_ref) = waiter.rx.as_mut() else {
+            return Err(ProtocolError::NotFound);
+        };
+        let waited = rx_ref.wait_for(|opt| opt.is_some()).await;
         match waited {
             Ok(ref_val) => ref_val
                 .as_ref()
@@ -366,71 +482,106 @@ impl DerivativeService {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn run_generation_task(
-    pool: &SqlitePool,
-    processor: Arc<dyn ImageProcessor>,
-    semaphore: Arc<Semaphore>,
-    in_flight: &Arc<Mutex<HashMap<(AssetId, DerivativeKind), InFlightSender>>>,
-    tx: &InFlightSender,
-    generation_timeout: Duration,
-    processor_version: i64,
-    key: &(AssetId, DerivativeKind),
-    orig_path: PathBuf,
-    abs_path: PathBuf,
-    rel_path: String,
-    fingerprint: String,
-) -> Result<Vec<u8>, ProtocolError> {
-    let asset_id = &key.0;
-    let kind = key.1;
+fn try_dispatch_locked(
+    shared: &Arc<SchedulerShared>,
+    state: &mut SchedulerState,
+    runtime: &tokio::runtime::Handle,
+) {
+    while state.active_workers < state.max_workers {
+        let Some(key) = state.queue.next() else {
+            break;
+        };
+        state.stats.queued_now = state.queue.len() as u64;
 
-    // R12 / D47: if every requester disappears while waiting for a permit, drop immediately
-    // without touching disk or libvips.
-    let permit = tokio::select! {
-        biased;
-        _ = tx.closed() => {
-            let mut guard = in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if tx.receiver_count() == 0 {
-                if guard.get(key).is_some_and(|cur| cur.same_channel(tx)) {
-                    guard.remove(key);
-                }
-                return Err(ProtocolError::NotFound);
+        let Some(job) = state.pending.remove(&key) else {
+            continue;
+        };
+
+        if job.tx.receiver_count() == 0 {
+            if state
+                .in_flight
+                .get(&key)
+                .is_some_and(|cur| cur.same_channel(&job.tx))
+            {
+                state.in_flight.remove(&key);
             }
-            drop(guard);
-            semaphore
-                .acquire_owned()
-                .await
-                .map_err(|_| ProtocolError::ServiceUnavailable)?
+            continue;
         }
-        acquired = Arc::clone(&semaphore).acquire_owned() => {
-            acquired.map_err(|_| ProtocolError::ServiceUnavailable)?
-        }
-    };
 
-    // Re-check under `in_flight` lock right after permit acquisition so a drop racing with
-    // `acquire_owned()` also cancels before `spawn_blocking` starts.
-    {
-        let mut guard = in_flight
+        state.active_workers += 1;
+        state.stats.started += 1;
+        runtime.spawn(run_dispatched_job(
+            Arc::clone(shared),
+            key,
+            job,
+            runtime.clone(),
+        ));
+    }
+}
+
+struct ActiveSlotGuard {
+    shared: Arc<SchedulerShared>,
+    runtime: tokio::runtime::Handle,
+    released: bool,
+}
+
+impl ActiveSlotGuard {
+    fn release_inner(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        let mut state = self
+            .shared
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if tx.receiver_count() == 0 {
-            if guard.get(key).is_some_and(|cur| cur.same_channel(tx)) {
-                guard.remove(key);
-            }
-            return Err(ProtocolError::NotFound);
-        }
+        state.active_workers = state.active_workers.saturating_sub(1);
+        try_dispatch_locked(&self.shared, &mut state, &self.runtime);
     }
+}
 
+impl Drop for ActiveSlotGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
+async fn run_dispatched_job(
+    shared: Arc<SchedulerShared>,
+    key: (AssetId, DerivativeKind),
+    job: PendingJob,
+    runtime: tokio::runtime::Handle,
+) {
+    let slot_guard = ActiveSlotGuard {
+        shared: Arc::clone(&shared),
+        runtime,
+        released: false,
+    };
+
+    let res = execute_generation_job(&shared, &key, &job, slot_guard).await;
+    if let Some(final_res) = res {
+        let _ = job.tx.send(Some(final_res));
+    }
+}
+
+async fn execute_generation_job(
+    shared: &Arc<SchedulerShared>,
+    key: &(AssetId, DerivativeKind),
+    job: &PendingJob,
+    slot_guard: ActiveSlotGuard,
+) -> Option<Result<Vec<u8>, ProtocolError>> {
+    let asset_id = &key.0;
+    let kind = key.1;
     let options = kind.options();
-    let abs_path_for_blocking = abs_path.clone();
-    let orig_path_for_blocking = orig_path.clone();
+    let processor = Arc::clone(&shared.processor);
+    let orig_path_for_blocking = job.orig_path.clone();
+    let abs_path_for_blocking = job.abs_path.clone();
 
-    // Move `permit` into the blocking task so that on timeout it stays held until
-    // the blocking libvips call finishes (TASK-2A j).
+    // Move `slot_guard` into `spawn_blocking` so on timeout it stays held until the
+    // blocking call finishes and immediately frees the worker slot upon return.
     let blocking_handle = tokio::task::spawn_blocking(move || {
-        let _held_permit = permit;
+        let _held_slot = slot_guard;
         processor.generate_derivative_atomic(
             &orig_path_for_blocking,
             &abs_path_for_blocking,
@@ -438,22 +589,38 @@ async fn run_generation_task(
         )
     });
 
-    let timed = tokio::time::timeout(generation_timeout, blocking_handle).await;
+    let timed = tokio::time::timeout(shared.generation_timeout, blocking_handle).await;
 
     let thumb_res = match timed {
         Err(_elapsed) => {
-            // Timeout answers 503 and does NOT mark the asset as `error`.
-            return Err(ProtocolError::ServiceUnavailable);
+            // Timeout answers 503 immediately and does NOT mark the asset as `error`.
+            {
+                let mut state = shared
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state
+                    .in_flight
+                    .get(key)
+                    .is_some_and(|cur| cur.same_channel(&job.tx))
+                {
+                    state.in_flight.remove(key);
+                }
+                state.stats.failed += 1;
+            }
+            let _ = job.tx.send(Some(Err(ProtocolError::ServiceUnavailable)));
+            return None;
         }
         Ok(Err(_join_err)) => {
-            return Err(ProtocolError::NotFound);
+            finalize_in_flight(shared, key, &job.tx, false);
+            return Some(Err(ProtocolError::NotFound));
         }
         Ok(Ok(Err(gen_err))) => {
             match gen_err {
                 DerivativeGenError::DecodeFailed => {
                     // R11a / D46a: re-check off-executor that the original is still readable
                     // and the root is still Active before persisting `assets.status = 'error'`.
-                    let orig_for_recheck = orig_path.clone();
+                    let orig_for_recheck = job.orig_path.clone();
                     let still_openable = tokio::task::spawn_blocking(move || {
                         std::fs::File::open(&orig_for_recheck).is_ok()
                     })
@@ -461,7 +628,7 @@ async fn run_generation_task(
                     .unwrap_or(false);
 
                     if still_openable {
-                        if let Ok(mut conn) = pool.acquire().await {
+                        if let Ok(mut conn) = shared.pool.acquire().await {
                             let still_active = matches!(
                                 get_asset_for_derivative(&mut conn, asset_id).await,
                                 Ok(Some(src))
@@ -480,36 +647,63 @@ async fn run_generation_task(
                 | DerivativeGenError::TooManyPixels
                 | DerivativeGenError::IoFailed => {}
             }
-            return Err(ProtocolError::NotFound);
+            finalize_in_flight(shared, key, &job.tx, false);
+            return Some(Err(ProtocolError::NotFound));
         }
         Ok(Ok(Ok(res))) => res,
     };
 
-    let bytes = tokio::fs::read(&abs_path)
-        .await
-        .map_err(|_| ProtocolError::NotFound)?;
-    if bytes.is_empty() {
-        return Err(ProtocolError::NotFound);
-    }
+    let bytes = match tokio::fs::read(&job.abs_path).await {
+        Ok(b) if !b.is_empty() => b,
+        _ => {
+            finalize_in_flight(shared, key, &job.tx, false);
+            return Some(Err(ProtocolError::NotFound));
+        }
+    };
 
     let generated_at = now_ms().unwrap_or(0);
     let row = DerivativeRow {
         id: crate::domain::new_id(),
         asset_id: asset_id.clone(),
         kind: kind.as_str().to_string(),
-        cache_relative_path: rel_path,
+        cache_relative_path: job.rel_path.clone(),
         width: i64::from(thumb_res.width),
         height: i64::from(thumb_res.height),
-        source_fingerprint: fingerprint,
-        processor_version,
+        source_fingerprint: job.fingerprint.clone(),
+        processor_version: shared.processor_version,
         generated_at_ms: generated_at,
     };
 
-    if let Ok(mut conn) = pool.acquire().await {
+    if let Ok(mut conn) = shared.pool.acquire().await {
         let _ = upsert_derivative(&mut conn, &row).await;
     }
 
-    Ok(bytes)
+    finalize_in_flight(shared, key, &job.tx, true);
+    Some(Ok(bytes))
+}
+
+fn finalize_in_flight(
+    shared: &Arc<SchedulerShared>,
+    key: &(AssetId, DerivativeKind),
+    tx: &InFlightSender,
+    succeeded: bool,
+) {
+    let mut state = shared
+        .state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if state
+        .in_flight
+        .get(key)
+        .is_some_and(|cur| cur.same_channel(tx))
+    {
+        state.in_flight.remove(key);
+    }
+    if succeeded {
+        state.stats.completed += 1;
+    } else {
+        state.stats.failed += 1;
+    }
 }
 
 /// Outcome of probing the bundled HEIC fixture at startup (R11b, D46b).
@@ -520,92 +714,100 @@ pub enum HeicProbeOutcome {
     Unknown,
 }
 
-/// Locates the bundled `image_orientation_6.heic` fixture in packaged or dev builds.
-pub fn find_bundled_heic_fixture(resource_dir: Option<&Path>) -> Option<PathBuf> {
+/// Returns the release-build candidate paths for the bundled HEIC fixture (risk 92).
+/// When `resource_dir` is provided (all packaged Tauri builds), contains only `<Resources>/resources/fixtures/`.
+pub fn release_heic_fixture_candidates(
+    resource_dir: Option<&Path>,
+    exe_path: Option<&Path>,
+) -> Vec<PathBuf> {
     const NAME: &str = "image_orientation_6.heic";
+    let mut out = Vec::new();
 
     if let Some(dir) = resource_dir {
-        for rel in [
-            format!("resources/fixtures/{NAME}"),
-            format!("fixtures/{NAME}"),
-        ] {
-            let cand = dir.join(rel);
-            if cand.is_file() {
-                return Some(cand);
+        out.push(dir.join("resources").join("fixtures").join(NAME));
+        return out;
+    }
+
+    if let Some(exe) = exe_path {
+        if let Some(parent) = exe.parent() {
+            if let Some(contents) = parent.parent() {
+                out.push(
+                    contents
+                        .join("Resources")
+                        .join("resources")
+                        .join("fixtures")
+                        .join(NAME),
+                );
             }
+            out.push(parent.join("resources").join("fixtures").join(NAME));
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if let Some(contents) = parent.parent() {
-                for rel in [
-                    format!("Resources/resources/fixtures/{NAME}"),
-                    format!("Resources/fixtures/{NAME}"),
-                ] {
-                    let cand = contents.join(rel);
-                    if cand.is_file() {
-                        return Some(cand);
-                    }
-                }
-            }
-            for rel in [
-                format!("resources/fixtures/{NAME}"),
-                format!("fixtures/{NAME}"),
-            ] {
-                let cand = parent.join(rel);
-                if cand.is_file() {
-                    return Some(cand);
-                }
-            }
-        }
-    }
+    out
+}
+
+#[cfg(any(debug_assertions, test))]
+fn dev_heic_fixture_candidates() -> Vec<PathBuf> {
+    const NAME: &str = "image_orientation_6.heic";
+    let mut out = Vec::new();
 
     if let Ok(manifest_dir) = std::env::var("CARGO_MANIFEST_DIR") {
         let base = PathBuf::from(manifest_dir);
-        let staged = base.join("resources").join("fixtures").join(NAME);
-        if staged.is_file() {
-            return Some(staged);
-        }
+        out.push(base.join("resources").join("fixtures").join(NAME));
         if let Some(repo_root) = base.parent() {
-            let gen = repo_root
-                .join("tests")
-                .join("fixtures")
-                .join("generated")
-                .join(NAME);
-            if gen.is_file() {
-                return Some(gen);
-            }
+            out.push(
+                repo_root
+                    .join("tests")
+                    .join("fixtures")
+                    .join("generated")
+                    .join(NAME),
+            );
         }
     }
 
     let compile_manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let compile_staged = compile_manifest
-        .join("resources")
-        .join("fixtures")
-        .join(NAME);
-    if compile_staged.is_file() {
-        return Some(compile_staged);
-    }
+    out.push(
+        compile_manifest
+            .join("resources")
+            .join("fixtures")
+            .join(NAME),
+    );
     if let Some(repo_root) = compile_manifest.parent() {
-        let compile_gen = repo_root
-            .join("tests")
+        out.push(
+            repo_root
+                .join("tests")
+                .join("fixtures")
+                .join("generated")
+                .join(NAME),
+        );
+    }
+
+    out.push(
+        PathBuf::from("tests")
             .join("fixtures")
             .join("generated")
-            .join(NAME);
-        if compile_gen.is_file() {
-            return Some(compile_gen);
+            .join(NAME),
+    );
+    out
+}
+
+/// Locates the bundled `image_orientation_6.heic` fixture in packaged or dev builds.
+pub fn find_bundled_heic_fixture(resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok();
+    for cand in release_heic_fixture_candidates(resource_dir, exe.as_deref()) {
+        if cand.is_file() {
+            return Some(cand);
         }
     }
 
-    let cwd_gen = PathBuf::from("tests")
-        .join("fixtures")
-        .join("generated")
-        .join(NAME);
-    if cwd_gen.is_file() {
-        return Some(cwd_gen);
+    #[cfg(any(debug_assertions, test))]
+    {
+        dev_heic_fixture_candidates()
+            .into_iter()
+            .find(|cand| cand.is_file())
     }
 
+    #[cfg(not(any(debug_assertions, test)))]
     None
 }
 
@@ -1384,12 +1586,13 @@ mod tests {
             finished_notify: Arc::clone(&finished_notify),
             release_gate: Arc::clone(&release_gate),
         });
-        let svc = Arc::new(DerivativeService::new_with_config(
+        let svc = Arc::new(DerivativeService::new_with_workers(
             fix.pool.clone(),
             fix.cache_dir.clone(),
             slow_proc.clone(),
             Duration::from_millis(200),
             PROCESSOR_VERSION,
+            2,
         ));
 
         let uri: http::Uri = format!("asset-thumb://localhost/{asset_id}/thumb_grid")
@@ -1404,7 +1607,7 @@ mod tests {
         assert_eq!(slow_proc.finished.load(Ordering::SeqCst), 0);
         assert_eq!(
             svc.available_permits(),
-            GENERATION_CONCURRENCY_LIMIT - 1,
+            1,
             "permit must stay held until the blocking call really ends"
         );
 
@@ -1430,13 +1633,13 @@ mod tests {
 
         // Wait briefly on task yield for the blocking closure to drop `_held_permit` after returning
         for _ in 0..100 {
-            if svc.available_permits() == GENERATION_CONCURRENCY_LIMIT {
+            if svc.available_permits() == 2 {
                 break;
             }
             tokio::task::yield_now().await;
         }
         assert_eq!(slow_proc.finished.load(Ordering::SeqCst), 1);
-        assert_eq!(svc.available_permits(), GENERATION_CONCURRENCY_LIMIT);
+        assert_eq!(svc.available_permits(), 2);
     }
 
     struct VanishingOriginalProcessor;
@@ -1852,10 +2055,13 @@ mod tests {
             entered_tx,
             release_gate: Arc::clone(&release_gate),
         });
-        let svc = Arc::new(DerivativeService::new(
+        let svc = Arc::new(DerivativeService::new_with_workers(
             fix.pool.clone(),
             fix.cache_dir.clone(),
             proc,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            2,
         ));
 
         // 1. Occupy all generation permits (2) with b1 and b2
@@ -1870,7 +2076,7 @@ mod tests {
 
         // Wait via channel until both permits are occupied inside generate_derivative_atomic
         let mut entered = Vec::new();
-        for _ in 0..GENERATION_CONCURRENCY_LIMIT {
+        for _ in 0..2 {
             entered.push(entered_rx.recv().await.expect("blocker entered"));
         }
         assert_eq!(svc.available_permits(), 0);
@@ -1931,6 +2137,433 @@ mod tests {
                 "stay.png".to_string(),
             ],
             "aborted queued generations must be dropped without touching disk or libvips"
+        );
+    }
+
+    struct ReleaseGateGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+    impl Drop for ReleaseGateGuard {
+        fn drop(&mut self) {
+            let (lock, cvar) = &*self.0;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *released = true;
+            cvar.notify_all();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn started_generation_finishes_and_is_cached_after_a_drop() {
+        let fix = setup_scanned_fixture(&[("image_plain.png", "b1.png")]).await;
+        let b1_id = id_for_name(&fix.pool, "b1.png").await;
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let _gate_guard = ReleaseGateGuard(Arc::clone(&release_gate));
+        let proc = Arc::new(QueuedDropTestProcessor {
+            inner: VipsImageProcessor::new().expect("VipsImageProcessor"),
+            blocker_names: ["b1.png".to_string()].into_iter().collect(),
+            entered_tx,
+            release_gate: Arc::clone(&release_gate),
+        });
+        let svc = Arc::new(DerivativeService::new_with_workers(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            1,
+        ));
+
+        let s = Arc::clone(&svc);
+        let id_clone = b1_id.clone();
+        let handle = tokio::spawn(async move {
+            s.get_or_generate(&id_clone, DerivativeKind::ThumbGrid)
+                .await
+        });
+
+        let started_name = entered_rx.recv().await.expect("b1 started");
+        assert_eq!(started_name, "b1.png");
+
+        // Send an empty wanted set after b1 already started: must NOT drop started work.
+        svc.set_wanted_thumbnails(1, Vec::new());
+
+        {
+            let (lock, cvar) = &*release_gate;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *released = true;
+            cvar.notify_all();
+        }
+
+        let res = handle.await.expect("join").expect("started b1 succeeds");
+        assert!(!res.is_empty());
+        assert_eq!(svc.get_thumbnail_stats().dropped, 0);
+
+        let deriv = {
+            let mut conn = fix.pool.acquire().await.expect("acquire");
+            get_derivative(&mut conn, &b1_id, DerivativeKind::ThumbGrid.as_str())
+                .await
+                .expect("query deriv")
+        };
+        assert!(deriv.is_some(), "started generation must be cached");
+    }
+
+    async fn id_for_name(pool: &SqlitePool, name: &str) -> AssetId {
+        let row: (String,) = sqlx::query_as(
+            "SELECT a.id FROM assets a JOIN files f ON a.primary_file_id = f.id WHERE f.name = ?;",
+        )
+        .bind(name)
+        .fetch_one(pool)
+        .await
+        .expect("asset by name");
+        AssetId::from(row.0)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropped_waiters_get_503_and_asset_is_not_marked() {
+        let fix = setup_scanned_fixture(&[
+            ("image_plain.png", "b1.png"),
+            ("image_plain.png", "drop_me.png"),
+        ])
+        .await;
+        let b1_id = id_for_name(&fix.pool, "b1.png").await;
+        let drop_id = id_for_name(&fix.pool, "drop_me.png").await;
+
+        let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let _gate_guard = ReleaseGateGuard(Arc::clone(&release_gate));
+        let proc = Arc::new(QueuedDropTestProcessor {
+            inner: VipsImageProcessor::new().expect("VipsImageProcessor"),
+            blocker_names: ["b1.png".to_string()].into_iter().collect(),
+            entered_tx,
+            release_gate: Arc::clone(&release_gate),
+        });
+        let svc = Arc::new(DerivativeService::new_with_workers(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            1,
+        ));
+
+        let s1 = Arc::clone(&svc);
+        let b1_clone = b1_id.clone();
+        let b1_handle = tokio::spawn(async move {
+            s1.get_or_generate(&b1_clone, DerivativeKind::ThumbGrid)
+                .await
+        });
+        assert_eq!(entered_rx.recv().await.expect("b1"), "b1.png");
+
+        let s2 = Arc::clone(&svc);
+        let drop_clone = drop_id.clone();
+        let drop_handle = tokio::spawn(async move {
+            let uri: http::Uri = format!("asset-thumb://localhost/{drop_clone}/thumb_grid")
+                .parse()
+                .expect("uri");
+            handle_protocol_request(Some(&s2), &http::Method::GET, &uri).await
+        });
+
+        while svc.in_flight_len() < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        // Wanted set excludes drop_me -> unstarted waiter gets 503 immediately
+        svc.set_wanted_thumbnails(1, vec![b1_id]);
+        let drop_resp = drop_handle.await.expect("join drop");
+        assert_eq!(drop_resp.status(), http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(drop_resp.body().is_empty());
+
+        let status: (String,) = sqlx::query_as("SELECT status FROM assets WHERE id = ?;")
+            .bind(drop_id.as_str())
+            .fetch_one(&fix.pool)
+            .await
+            .expect("asset status");
+        assert_eq!(
+            status.0, "present",
+            "dropped asset must not be marked error"
+        );
+
+        let stats = svc.get_thumbnail_stats();
+        assert_eq!(stats.dropped, 1);
+
+        {
+            let (lock, cvar) = &*release_gate;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *released = true;
+            cvar.notify_all();
+        }
+        let _ = b1_handle.await.expect("b1 join").expect("b1 ok");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn burst_of_500_then_wanted_30_serves_the_30_first() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("burst500.db");
+        let cache_dir = temp.path().join("cache");
+        std::fs::create_dir_all(&cache_dir).expect("cache dir");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+
+        let root_path = temp.path().join("root");
+        std::fs::create_dir_all(&root_path).expect("root dir");
+        let root_id = crate::domain::RootId::from(crate::domain::new_id());
+        let root_bytes = root_path.to_string_lossy().as_bytes().to_vec();
+        sqlx::query(
+            "INSERT INTO library_roots (
+               id, label, path_display, path_native, status,
+               follow_symlinks, include_hidden, created_at_ms, updated_at_ms
+             ) VALUES (?, 'Burst', '/burst', ?, 'active', 0, 0, 1000, 1000);",
+        )
+        .bind(root_id.as_str())
+        .bind(&root_bytes)
+        .execute(&pool)
+        .await
+        .expect("insert root");
+        sqlx::query(
+            "INSERT INTO folders (
+               id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+             ) VALUES ('froot', ?, NULL, '', '', X'', X'', 'present');",
+        )
+        .bind(root_id.as_str())
+        .execute(&pool)
+        .await
+        .expect("insert folder");
+
+        // Create 1 blocker + 500 distinct queued assets
+        let mut asset_ids = Vec::with_capacity(500);
+        let blocker_id = AssetId::from(crate::domain::new_id());
+        let mut tx = pool.begin().await.expect("begin");
+
+        async fn insert_test_pair(
+            tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+            rid: &str,
+            fid: &str,
+            aid: &str,
+            name: &str,
+            key: &[u8],
+        ) {
+            sqlx::query(
+                "INSERT INTO files (
+                   id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+                   size_bytes, modified_at_ms, status, created_in_catalog_at_ms, updated_at_ms
+                 ) VALUES (?, ?, 'froot', ?, 'jpg', ?, ?, ?, 1024, 1000, 'present', 1000, 1000);",
+            )
+            .bind(fid)
+            .bind(rid)
+            .bind(name)
+            .bind(name)
+            .bind(key)
+            .bind(key)
+            .execute(&mut **tx)
+            .await
+            .expect("insert file");
+
+            sqlx::query(
+                "INSERT INTO assets (
+                   id, kind, primary_file_id, format, is_favorite, status,
+                   created_in_catalog_at_ms, updated_at_ms
+                 ) VALUES (?, 'image', ?, 'jpeg', 0, 'present', 1000, 1000);",
+            )
+            .bind(aid)
+            .bind(fid)
+            .execute(&mut **tx)
+            .await
+            .expect("insert asset");
+        }
+
+        std::fs::write(root_path.join("blocker.jpg"), b"x").expect("write blocker");
+        insert_test_pair(
+            &mut tx,
+            root_id.as_str(),
+            &crate::domain::new_id(),
+            blocker_id.as_str(),
+            "blocker.jpg",
+            b"blocker.jpg",
+        )
+        .await;
+
+        for i in 0..500usize {
+            let name = format!("img_{i:03}.jpg");
+            std::fs::write(root_path.join(&name), b"x").expect("write img");
+            let aid = AssetId::from(crate::domain::new_id());
+            asset_ids.push(aid.clone());
+            insert_test_pair(
+                &mut tx,
+                root_id.as_str(),
+                &crate::domain::new_id(),
+                aid.as_str(),
+                &name,
+                name.as_bytes(),
+            )
+            .await;
+        }
+        tx.commit().await.expect("commit");
+
+        struct FakeSlowBurstProcessor {
+            started_names: Arc<Mutex<Vec<String>>>,
+            blocker_entered_tx: tokio::sync::mpsc::UnboundedSender<String>,
+            release_gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        }
+        impl ImageProcessor for FakeSlowBurstProcessor {
+            fn generate_thumbnail(
+                &self,
+                _input_path: &Path,
+                _output_path: &Path,
+                _max_edge: u32,
+            ) -> Result<ThumbnailResult, ImageProcessorError> {
+                unreachable!()
+            }
+            fn generate_derivative_atomic(
+                &self,
+                input_path: &Path,
+                output_path: &Path,
+                _options: ThumbnailGenOptions,
+            ) -> Result<ThumbnailResult, DerivativeGenError> {
+                let name = input_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                if name == "blocker.jpg" {
+                    let _ = self.blocker_entered_tx.send(name);
+                    let (lock, cvar) = &*self.release_gate;
+                    let mut released = lock
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    while !*released {
+                        released = cvar
+                            .wait(released)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    }
+                } else {
+                    self.started_names
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(name);
+                }
+                if let Some(parent) = output_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                std::fs::write(output_path, b"RIFF0000WEBP").expect("write fake webp");
+                Ok(ThumbnailResult {
+                    width: 64,
+                    height: 64,
+                })
+            }
+            fn is_loader_supported(&self, _loader: &str) -> bool {
+                true
+            }
+            fn query_supported_loaders(&self) -> Vec<String> {
+                vec!["jpegload".to_string()]
+            }
+        }
+
+        let started_names = Arc::new(Mutex::new(Vec::new()));
+        let (blocker_tx, mut blocker_rx) = tokio::sync::mpsc::unbounded_channel();
+        let release_gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let _gate_guard = ReleaseGateGuard(Arc::clone(&release_gate));
+        let proc = Arc::new(FakeSlowBurstProcessor {
+            started_names: Arc::clone(&started_names),
+            blocker_entered_tx: blocker_tx,
+            release_gate: Arc::clone(&release_gate),
+        });
+        let svc = Arc::new(DerivativeService::new_with_workers(
+            pool,
+            cache_dir,
+            proc,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            1,
+        ));
+
+        let s_blocker = Arc::clone(&svc);
+        let b_id = blocker_id.clone();
+        let blocker_handle = tokio::spawn(async move {
+            s_blocker
+                .get_or_generate(&b_id, DerivativeKind::ThumbGrid)
+                .await
+        });
+        assert_eq!(blocker_rx.recv().await.expect("blocker"), "blocker.jpg");
+
+        // Enqueue 500 distinct requests while worker 1 is busy on blocker.jpg
+        let mut handles = Vec::with_capacity(500);
+        for aid in &asset_ids {
+            let s = Arc::clone(&svc);
+            let id = aid.clone();
+            handles.push(tokio::spawn(async move {
+                s.get_or_generate(&id, DerivativeKind::ThumbGrid).await
+            }));
+        }
+
+        while svc.in_flight_len() < 501 {
+            tokio::task::yield_now().await;
+        }
+
+        // Send a wanted set of 30 items in reverse order from tail of the 500
+        let wanted_30: Vec<AssetId> = (470..500).rev().map(|i| asset_ids[i].clone()).collect();
+        let expected_names: Vec<String> = (470..500)
+            .rev()
+            .map(|i| format!("img_{i:03}.jpg"))
+            .collect();
+        svc.set_wanted_thumbnails(1, wanted_30);
+
+        // Release the blocker so all remaining queued items run
+        {
+            let (lock, cvar) = &*release_gate;
+            let mut released = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *released = true;
+            cvar.notify_all();
+        }
+
+        blocker_handle
+            .await
+            .expect("blocker join")
+            .expect("blocker ok");
+        let mut ok_count = 0usize;
+        let mut err_503_count = 0usize;
+        for h in handles {
+            match h.await.expect("join") {
+                Ok(_) => ok_count += 1,
+                Err(ProtocolError::ServiceUnavailable) => err_503_count += 1,
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+
+        assert_eq!(ok_count, 30);
+        assert_eq!(err_503_count, 470);
+        let ran = started_names
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            ran, expected_names,
+            "all 30 wanted items must run in exact wanted order and the other 470 must be dropped"
+        );
+
+        let stats = svc.get_thumbnail_stats();
+        assert_eq!(stats.requested, 501);
+        assert_eq!(stats.started, 31);
+        assert_eq!(stats.completed, 31);
+        assert_eq!(stats.dropped, 470);
+        assert_eq!(stats.queued_now, 0);
+    }
+
+    #[test]
+    fn release_heic_fixture_candidates_contains_only_resources_fixtures() {
+        let res_dir = Path::new("/App/Contents/Resources");
+        let exe_path = Path::new("/App/Contents/MacOS/photos-manager");
+        let cands = release_heic_fixture_candidates(Some(res_dir), Some(exe_path));
+        assert_eq!(
+            cands,
+            vec![PathBuf::from(
+                "/App/Contents/Resources/resources/fixtures/image_orientation_6.heic"
+            )]
         );
     }
 }

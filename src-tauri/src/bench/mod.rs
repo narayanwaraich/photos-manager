@@ -88,31 +88,35 @@ fn render_distinct_64x64_rgb(index: usize) -> Vec<u8> {
     rgb
 }
 
-/// Renders a 4000x3000 RGB image with high-frequency pseudo-random texture + gradients
-/// so JPEG compression at Q=92 yields a realistic >= 1.5 MB camera-sized file.
-fn render_large_noisy_rgb(seed_index: usize) -> Vec<u8> {
+/// Renders a 4000x3000 RGB image with smooth gradients and moderate pseudo-random
+/// texture so JPEG compression at Q=85 yields a realistic 2–6 MB photo-like file.
+fn render_large_photo_like_rgb(seed_index: usize) -> Vec<u8> {
     const W: usize = 4000;
     const H: usize = 3000;
     let mut rgb = vec![0u8; W * H * 3];
     let mut state = (seed_index as u64 + 1).wrapping_mul(0xD134_2543_DE82_EF95);
+    let phase_x = ((seed_index % 7) as i32) * 3;
+    let phase_y = ((seed_index % 5) as i32) * 5;
 
     for y in 0..H {
-        let base_g = ((y * 255) / H) as u8;
+        let grad_y = ((y * 220) / H) as i32;
+        let band_y = (((y / 24) + phase_y as usize) % 24) as i32;
         for x in 0..W {
             state ^= state << 13;
             state ^= state >> 7;
             state ^= state << 17;
 
-            let base_r = ((x * 255) / W) as u8;
-            let base_b = (((x + y) * 127) / (W + H)) as u8;
-            let n0 = (state & 0x7F) as u8;
-            let n1 = ((state >> 8) & 0x7F) as u8;
-            let n2 = ((state >> 16) & 0x7F) as u8;
+            let grad_x = ((x * 220) / W) as i32;
+            let soft_wave = ((((x / 16) as i32 + phase_x) * (y / 16) as i32) % 32) - 16;
+            // Moderate noise (+/- 15) over smooth gradient + low-frequency structure
+            let n0 = ((state & 0x1F) as i32) - 15;
+            let n1 = (((state >> 6) & 0x1F) as i32) - 15;
+            let n2 = (((state >> 12) & 0x1F) as i32) - 15;
 
             let off = (y * W + x) * 3;
-            rgb[off] = (base_r >> 1).wrapping_add(n0);
-            rgb[off + 1] = (base_g >> 1).wrapping_add(n1);
-            rgb[off + 2] = (base_b >> 1).wrapping_add(n2);
+            rgb[off] = (grad_x + soft_wave + n0).clamp(0, 255) as u8;
+            rgb[off + 1] = (grad_y + band_y + n1).clamp(0, 255) as u8;
+            rgb[off + 2] = (((grad_x + grad_y) / 2) + n2).clamp(0, 255) as u8;
         }
     }
 
@@ -208,34 +212,41 @@ fn bench_generate_catalogue_files() {
 }
 
 #[test]
-#[ignore = "Realistic 4000x3000 JPEG generator (TASK-2B A1 a); requires PM_BENCH_DIR"]
+#[ignore = "Realistic 4000x3000 JPEG generator (TASK-2B A1 a, amendment 35); requires PM_BENCH_DIR"]
 fn bench_generate_large_jpegs() {
     let out_dir = require_empty_bench_dir();
     let processor = VipsImageProcessor::new().expect("VipsImageProcessor::new");
     let started = Instant::now();
     let mut total_bytes: u64 = 0;
     let mut min_bytes: u64 = u64::MAX;
+    let mut max_bytes: u64 = 0;
 
     for i in 0..24usize {
         let file_path = out_dir.join(format!("large_{i:02}.jpg"));
-        let rgb = render_large_noisy_rgb(i);
+        let rgb = render_large_photo_like_rgb(i);
         processor
-            .write_rgb_jpeg(&rgb, 4000, 3000, &file_path, 92)
+            .write_rgb_jpeg(&rgb, 4000, 3000, &file_path, 85)
             .expect("write 4000x3000 jpeg");
 
         let size = std::fs::metadata(&file_path).expect("metadata").len();
         assert!(
-            size >= 1_500_000,
-            "large JPEG {} is too small ({size} bytes < 1.5 MB)",
+            size >= 2_000_000,
+            "large JPEG {} is too small ({size} bytes < 2 MB)",
+            file_path.display()
+        );
+        assert!(
+            size <= 6_000_000,
+            "large JPEG {} is too large ({size} bytes > 6 MB)",
             file_path.display()
         );
         total_bytes += size;
         min_bytes = min_bytes.min(size);
+        max_bytes = max_bytes.max(size);
     }
 
     let elapsed = started.elapsed().as_secs_f64();
     println!(
-        "BENCH generated_large files=24 bytes={total_bytes} min_file_bytes={min_bytes} seconds={elapsed:.2}"
+        "BENCH generated_large files=24 bytes={total_bytes} min_file_bytes={min_bytes} max_file_bytes={max_bytes} seconds={elapsed:.2}"
     );
 }
 
@@ -532,9 +543,9 @@ fn bench_thumbnail_throughput() {
         let mut generated = Vec::with_capacity(24);
         for i in 0..24usize {
             let p = dir.path().join(format!("large_{i:02}.jpg"));
-            let rgb = render_large_noisy_rgb(i);
+            let rgb = render_large_photo_like_rgb(i);
             processor
-                .write_rgb_jpeg(&rgb, 4000, 3000, &p, 92)
+                .write_rgb_jpeg(&rgb, 4000, 3000, &p, 85)
                 .expect("write 4000x3000 jpeg");
             generated.push(p);
         }
@@ -542,7 +553,12 @@ fn bench_thumbnail_throughput() {
         generated
     };
 
+    let v0_processor = VipsImageProcessor::with_mutex_mode(false).expect("VipsImageProcessor V0");
     for workers in [1usize, 2, 4] {
-        run_thumbnail_throughput_with_workers(&processor, &inputs, workers, "V0");
+        run_thumbnail_throughput_with_workers(&v0_processor, &inputs, workers, "V0");
+    }
+    let v1_processor = VipsImageProcessor::with_mutex_mode(true).expect("VipsImageProcessor V1");
+    for workers in [1usize, 2, 4] {
+        run_thumbnail_throughput_with_workers(&v1_processor, &inputs, workers, "V1");
     }
 }

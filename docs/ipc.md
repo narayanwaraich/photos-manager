@@ -134,12 +134,17 @@ Tagged discriminated union on the `kind` field:
   - Unreadable original / non-Active root returns `404` with empty body and never marks `assets.status = 'error'`. Fresh cached derivatives continue to serve when a root is offline.
   - Decode failure on a readable file sets `assets.status = 'error'`, returns `404`, and is not retried until a scan observes a changed fingerprint (which resets status to `present`).
   - Images exceeding 200 megapixels are refused via header-only inspection before pixel decoding.
-  - Process-wide limit of 2 waiting-and-running generations (and `VIPS_OP_MUTEX` inside libvips) with a 30 s per-generation timeout (`503` without marking `error`; permit stays held until the blocking libvips call finishes because a blocking libvips call cannot be killed).
+  - Process-wide limit of 4 parallel worker slots (`GENERATION_CONCURRENCY_LIMIT = 4`, chosen by A2(k) benchmark on 2–6 MB JPEGs: V1 narrow error-clear mutex gave +68.5% at 2 workers over V0, and 4 workers reached 133.89/s vs 74.48/s at 2 workers) with a 30 s per-generation timeout (`503` without marking `error`; worker slot stays held until the blocking libvips call finishes because a blocking libvips call cannot be killed).
   - Concurrent requests for the same `(asset_id, kind)` share one detached generation; aborting a WebView request does not cancel the generation.
+  - **Priority queue & wanted-set drops (TASK-2B A2 f–j):**
+    - `set_wanted_thumbnails({ seq, ids }) -> Result<(), IpcError>`: accepts up to 600 UUID asset IDs in display priority order (visible rows first, then nearest overscan rows) and an increasing `seq`. Non-increasing `seq` calls are ignored with `Ok(())`; invalid UUIDs or `> 600` IDs return `invalid_request` and store nothing. Pure in-memory state; returns immediately.
+    - `get_thumbnail_stats() -> Result<ThumbnailStats, IpcError>`: returns numeric queue counters (`requested`, `started`, `completed`, `dropped`, `failed`, `queuedNow`, `queuedMax`); zero IDs or paths.
+    - **Queue ordering:** (1) `preview` requests (newest first), (2) `thumb_grid` requests that arrived after the latest wanted set and are not in it yet (newest first), (3) `thumb_grid` requests in the latest wanted set by list position.
+    - **Drops:** Unstarted `thumb_grid` generations that arrived before/at the latest wanted set and are absent from it are dropped immediately with `503 Service Unavailable` (never marked `error`, never cached). Started generations finish and are cached; `preview` requests are never dropped.
 
-### Honest Limits (TASK-2A)
+### Honest Limits (TASK-2A / TASK-2B A2)
 
-- **Serial libvips generation:** `VIPS_OP_MUTEX` still serialises thumbnail generation one at a time inside libvips (parallel benchmark and tuning come in TASK-2B).
-- **First view speed:** The first view of a large uncached folder is slow while thumbnails are generated on demand; subsequent views serve directly from cache.
-- **No cache size cap yet:** Cache size cap and LRU eviction come in TASK-2B.
-- **UI scope:** The Phase 2A grid and viewer support folder filtering, manual windowing, and keyboard navigation (`Esc`, `ArrowLeft`, `ArrowRight`); timeline scrubber, search, folder tree, zoom/pan, and filmstrip are out of scope for 2A.
+- **No background pre-generation job:** Thumbnails are generated only when requested by the grid or viewer; there is still no background pre-generation job.
+- **First view speed:** The first view of a large uncached folder generates visible tiles on demand; subsequent views serve directly from cache.
+- **No cache size cap yet:** Cache size cap and LRU eviction come in Commit 3 (Theme B).
+- **UI scope:** Offset windowing (`count_assets` + `list_assets(offset)`) and debounced wanted sets (`set_wanted_thumbnails`) are active; folder tree, arrow-key navigation, and RAW previews follow in Commits 4–5.

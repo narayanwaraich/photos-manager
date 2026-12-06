@@ -4,15 +4,19 @@ import {
   countAssets,
   detectThumbPlatform,
   getAsset,
+  getThumbnailStats,
   listAssets,
   listRoots,
+  setWantedThumbnails,
   thumbUrl,
   type AssetDetail,
   type AssetListItem,
   type RootSummary,
+  type ThumbnailStats,
 } from "../lib/tauri";
 import { columnsFor, computeVisibleRange } from "../lib/gridLayout";
 import { isStale, windowsForRange, windowsToKeep } from "../lib/gridWindows";
+import { buildWantedList } from "../lib/wantedList";
 import { summariseFrames, type FrameSummary } from "../lib/frameMeter";
 import {
   applyRootAvailability,
@@ -66,6 +70,13 @@ const OVERSCAN_ROWS = 2;
 const WINDOW_SIZE = 200;
 const MAX_LOADED_WINDOWS = 40;
 const MAX_IN_FLIGHT_WINDOWS = 2;
+const WANTED_DEBOUNCE_MS = 100;
+
+let nextWantedSeqCounter = 0;
+function allocateWantedSeq(): number {
+  nextWantedSeqCounter += 1;
+  return nextWantedSeqCounter;
+}
 
 type WindowMap = Record<number, AssetListItem[]>;
 
@@ -121,7 +132,7 @@ export function PhotoGrid({
   const [pendingFocusAssetId, setPendingFocusAssetId] = useState<string | null>(null);
   const [restoredFocusAssetId, setRestoredFocusAssetId] = useState<string | null>(null);
 
-  // Dev-only frame meter state (compiled out of production builds via import.meta.env.DEV)
+  // Dev-only frame meter & thumbnail queue counters (compiled out of production builds via import.meta.env.DEV)
   const [frameMeterEnabled, setFrameMeterEnabled] = useState<boolean>(false);
   const [frameSummary, setFrameSummary] = useState<FrameSummary>({
     sampleCount: 0,
@@ -129,6 +140,7 @@ export function PhotoGrid({
     worstFrameMs: 0,
     longFrames: 0,
   });
+  const [thumbStats, setThumbStats] = useState<ThumbnailStats | null>(null);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -148,6 +160,10 @@ export function PhotoGrid({
   const frameTimestampsRef = useRef<number[]>([]);
   const lastScrollMsRef = useRef<number>(0);
   const rafIdRef = useRef<number | null>(null);
+  const wantedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const scrollStopTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const latestWantedRef = useRef<{ key: string; ids: string[] }>({ key: "", ids: [] });
+  const lastSentWantedKeyRef = useRef<string | null>(null);
 
   const fetchRootsList = useCallback(async () => {
     const res = await listRoots();
@@ -256,6 +272,19 @@ export function PhotoGrid({
     [scrollTop, viewportHeight, columns, safeTotal],
   );
 
+  const strictVisibleRange = useMemo(
+    () =>
+      computeVisibleRange({
+        scrollTop,
+        viewportHeight,
+        rowHeight: ROW_HEIGHT,
+        columns,
+        total: safeTotal,
+        overscanRows: 0,
+      }),
+    [scrollTop, viewportHeight, columns, safeTotal],
+  );
+
   const neededWindows = useMemo(() => {
     const base = windowsForRange({
       firstIndex: visibleRange.firstIndex,
@@ -356,6 +385,65 @@ export function PhotoGrid({
     },
     [reconciledWindows, safeTotal],
   );
+
+  const wantedIds = useMemo(() => {
+    if (safeTotal === 0 || visibleRange.lastIndex < visibleRange.firstIndex) {
+      return [];
+    }
+    const mountedItems: Record<number, AssetListItem | undefined> = {};
+    for (let i = visibleRange.firstIndex; i <= visibleRange.lastIndex; i += 1) {
+      mountedItems[i] = getItemAt(i);
+    }
+    return buildWantedList({
+      visibleRange: strictVisibleRange,
+      overscanRange: visibleRange,
+      items: mountedItems,
+    });
+  }, [safeTotal, strictVisibleRange, visibleRange, getItemAt]);
+
+  const wantedKey = useMemo(() => wantedIds.join(","), [wantedIds]);
+  latestWantedRef.current = { key: wantedKey, ids: wantedIds };
+
+  const sendWantedNow = useCallback((key: string, ids: string[]) => {
+    if (lastSentWantedKeyRef.current === key) {
+      return;
+    }
+    lastSentWantedKeyRef.current = key;
+    const seq = allocateWantedSeq();
+    void setWantedThumbnails(seq, ids).catch(() => {
+      // Failed wanted-set updates are ignored (queue still serves newest-first).
+    });
+  }, []);
+
+  // Debounce wanted-set IPC (100 ms) whenever mounted-tile list changes (TASK-2B A2 i).
+  useEffect(() => {
+    if (wantedTimerRef.current !== null) {
+      clearTimeout(wantedTimerRef.current);
+    }
+    wantedTimerRef.current = setTimeout(() => {
+      wantedTimerRef.current = null;
+      sendWantedNow(wantedKey, wantedIds);
+    }, WANTED_DEBOUNCE_MS);
+
+    return () => {
+      if (wantedTimerRef.current !== null) {
+        clearTimeout(wantedTimerRef.current);
+        wantedTimerRef.current = null;
+      }
+    };
+  }, [wantedKey, wantedIds, sendWantedNow]);
+
+  // Send an empty wanted list on unmount so pending unstarted thumbnails can be dropped.
+  useEffect(() => {
+    return () => {
+      if (scrollStopTimerRef.current !== null) {
+        clearTimeout(scrollStopTimerRef.current);
+        scrollStopTimerRef.current = null;
+      }
+      const seq = allocateWantedSeq();
+      void setWantedThumbnails(seq, []).catch(() => {});
+    };
+  }, []);
 
   // Clear tile failure flags when items leave the visible window or recover from offline
   useEffect(() => {
@@ -519,6 +607,28 @@ export function PhotoGrid({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [viewerIndex, safeTotal]);
 
+  // Dev-only polling for thumbnail queue counters (compiled out of production builds).
+  useEffect(() => {
+    if (!import.meta.env.DEV) {
+      return undefined;
+    }
+    let active = true;
+    const pollStats = () => {
+      if (!active || document.visibilityState === "hidden") return;
+      void getThumbnailStats().then((res) => {
+        if (active && res.status === "ok") {
+          setThumbStats(res.data);
+        }
+      });
+    };
+    pollStats();
+    const id = setInterval(pollStats, 500);
+    return () => {
+      active = false;
+      clearInterval(id);
+    };
+  }, []);
+
   // Stop any active rAF loop when frame meter turns off or component unmounts
   useEffect(() => {
     if (!frameMeterEnabled && rafIdRef.current !== null) {
@@ -665,6 +775,16 @@ export function PhotoGrid({
               <strong>{frameSummary.longFrames}</strong> ({frameSummary.sampleCount} samples)
             </span>
           )}
+          {thumbStats && (
+            <span>
+              Queue: req <strong>{thumbStats.requested}</strong> · started{" "}
+              <strong>{thumbStats.started}</strong> · ok <strong>{thumbStats.completed}</strong> ·
+              dropped <strong>{thumbStats.dropped}</strong> · fail{" "}
+              <strong>{thumbStats.failed}</strong> · q{" "}
+              <strong>{thumbStats.queuedNow}</strong> (max{" "}
+              <strong>{thumbStats.queuedMax}</strong>)
+            </span>
+          )}
         </div>
       )}
 
@@ -724,6 +844,14 @@ export function PhotoGrid({
           onScroll={(e) => {
             setScrollTop(e.currentTarget.scrollTop);
             recordScrollBurstFrame();
+            if (scrollStopTimerRef.current !== null) {
+              clearTimeout(scrollStopTimerRef.current);
+            }
+            scrollStopTimerRef.current = setTimeout(() => {
+              scrollStopTimerRef.current = null;
+              const latest = latestWantedRef.current;
+              sendWantedNow(latest.key, latest.ids);
+            }, WANTED_DEBOUNCE_MS);
           }}
           style={{
             height: "60vh",

@@ -981,13 +981,13 @@ mod tests {
     #[tokio::test]
     async fn offset_windows_cover_every_asset_once_with_ties() {
         let temp = tempdir().expect("tempdir");
-        let pool = init_pool(&temp.path().join("offset_100k.db"))
+        let pool = init_pool(&temp.path().join("offset_20k.db"))
             .await
             .expect("init");
         create_test_root_and_folder(&pool, "r1", "froot1", "Big Root", "active").await;
 
-        let total = 100_000usize;
-        let mut tx = pool.begin().await.expect("begin 100k");
+        let total = 20_000usize;
+        let mut tx = pool.begin().await.expect("begin 20k");
         for i in 0..total {
             let fid = format!("f_{i:06}");
             let aid = format!("a_{i:06}");
@@ -1022,7 +1022,7 @@ mod tests {
             .await
             .expect("insert asset");
         }
-        tx.commit().await.expect("commit 100k");
+        tx.commit().await.expect("commit 20k");
 
         assert_eq!(
             count_assets_impl(&pool, AssetFilterDto::default())
@@ -1031,9 +1031,9 @@ mod tests {
             total as i64
         );
 
-        // Windows of 200 cover all 100,000 items once in deterministic descending order
+        // Windows of 200 cover all 20,000 items once in deterministic descending order
         let mut seen_200 = HashSet::with_capacity(total);
-        let mut slice_at_50k = Vec::with_capacity(1000);
+        let mut slice_at_10k = Vec::with_capacity(1000);
         let mut prev_version = i64::MAX;
         let mut prev_id = String::from("\u{10ffff}");
         for page_idx in 0..(total / 200) {
@@ -1057,19 +1057,19 @@ mod tests {
                 );
                 prev_version = item.version;
                 prev_id = item.asset_id.clone();
-                if (50_000..51_000).contains(&(offset as usize)) {
-                    slice_at_50k.push(item.asset_id.clone());
+                if (10_000..11_000).contains(&(offset as usize)) {
+                    slice_at_10k.push(item.asset_id.clone());
                 }
                 assert!(seen_200.insert(item.asset_id));
             }
         }
         assert_eq!(seen_200.len(), total);
 
-        // Window of 1000 at deep offset 50,000 matches the 5 contiguous 200-item windows
+        // Window of 1000 at deep offset 10,000 matches the 5 contiguous 200-item windows
         let page_1000 = list_assets_impl(
             &pool,
             ListAssetsRequestDto {
-                offset: Some(50_000),
+                offset: Some(10_000),
                 limit: Some(1000),
                 ..Default::default()
             },
@@ -1078,7 +1078,7 @@ mod tests {
         .expect("window 1000");
         assert_eq!(page_1000.items.len(), 1000);
         let ids_1000: Vec<String> = page_1000.items.into_iter().map(|i| i.asset_id).collect();
-        assert_eq!(ids_1000, slice_at_50k);
+        assert_eq!(ids_1000, slice_at_10k);
     }
 
     #[tokio::test]

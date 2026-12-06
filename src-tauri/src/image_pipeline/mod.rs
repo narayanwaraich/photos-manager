@@ -1,4 +1,5 @@
 pub mod derivatives;
+pub mod queue;
 pub mod vips;
 
 use std::fmt;
