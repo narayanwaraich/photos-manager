@@ -43,7 +43,7 @@ pub fn exiftool_args_for_os(is_windows: bool) -> Vec<&'static str> {
 
 /// Builds fixed ExifTool binary extraction args for one preview tag on stdin (`-@ -`).
 /// Never includes `ThumbnailImage` and never passes paths in CLI args (TASK-2B D u/v).
-pub fn raw_preview_args_for_os(is_windows: bool, tag_flag: &'static str) -> Vec<&'static str> {
+pub fn raw_preview_args_for_os(is_windows: bool, tag_flag: &str) -> Vec<&str> {
     let mut args = vec![
         "-b",
         "-m",
@@ -65,6 +65,29 @@ pub fn raw_preview_args_for_os(is_windows: bool, tag_flag: &'static str) -> Vec<
 /// Validates minimum size and JPEG SOI marker (`0xFF 0xD8`) before writing to cache.
 pub fn looks_like_jpeg(bytes: &[u8]) -> bool {
     bytes.len() >= MIN_RAW_PREVIEW_BYTES && bytes.starts_with(&[0xFF, 0xD8])
+}
+
+/// Evaluates `RAW_PREVIEW_TAGS` in priority order (`JpgFromRaw`, `PreviewImage`,
+/// `OtherImage`) using `fetch_tag`, returning the first valid embedded JPEG preview.
+/// Never queries `ThumbnailImage`.
+pub async fn extract_raw_preview_with<F, Fut>(
+    mut fetch_tag: F,
+) -> Result<ExtractedRawPreview, RawPreviewError>
+where
+    F: FnMut(String) -> Fut,
+    Fut: Future<Output = Result<Vec<u8>, RawPreviewError>>,
+{
+    for tag_name in RAW_PREVIEW_TAGS {
+        let tag_flag = format!("-{tag_name}");
+        let bytes = fetch_tag(tag_flag).await?;
+        if looks_like_jpeg(&bytes) {
+            return Ok(ExtractedRawPreview {
+                tag: tag_name.to_string(),
+                bytes,
+            });
+        }
+    }
+    Err(RawPreviewError::NoPreview)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -269,44 +292,28 @@ impl ExifToolAdapter {
     ) -> Result<ExtractedRawPreview, RawPreviewError> {
         let deadline = tokio::time::Instant::now() + timeout;
 
-        for (tag_flag, tag_name) in [
-            ("-JpgFromRaw", "JpgFromRaw"),
-            ("-PreviewImage", "PreviewImage"),
-            ("-OtherImage", "OtherImage"),
-        ] {
+        extract_raw_preview_with(|tag_flag| async move {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(RawPreviewError::Timeout);
             }
 
-            let args = raw_preview_args_for_os(cfg!(windows), tag_flag);
+            let args = raw_preview_args_for_os(cfg!(windows), &tag_flag);
             match self
                 .run_exiftool_command(&args, file_path, remaining, MAX_RAW_PREVIEW_BYTES)
                 .await
             {
-                Ok((_status, stdout_bytes, _stderr)) => {
-                    if looks_like_jpeg(&stdout_bytes) {
-                        return Ok(ExtractedRawPreview {
-                            tag: tag_name.to_string(),
-                            bytes: stdout_bytes,
-                        });
-                    }
-                }
-                Err(MetadataError::ExecutableNotFound) => {
-                    return Err(RawPreviewError::ExifToolUnavailable);
-                }
+                Ok((_status, stdout_bytes, _stderr)) => Ok(stdout_bytes),
+                Err(MetadataError::ExecutableNotFound) => Err(RawPreviewError::ExifToolUnavailable),
                 Err(MetadataError::Io(std::io::ErrorKind::NotFound)) => {
-                    return Err(RawPreviewError::ExifToolUnavailable);
+                    Err(RawPreviewError::ExifToolUnavailable)
                 }
-                Err(MetadataError::Timeout(_)) => return Err(RawPreviewError::Timeout),
-                Err(MetadataError::OutputSizeExceeded(_)) => {
-                    return Err(RawPreviewError::TooLarge);
-                }
-                Err(_) => return Err(RawPreviewError::Failed),
+                Err(MetadataError::Timeout(_)) => Err(RawPreviewError::Timeout),
+                Err(MetadataError::OutputSizeExceeded(_)) => Err(RawPreviewError::TooLarge),
+                Err(_) => Err(RawPreviewError::Failed),
             }
-        }
-
-        Err(RawPreviewError::NoPreview)
+        })
+        .await
     }
 
     async fn run_exiftool_command(
@@ -1322,5 +1329,81 @@ fn main() {{
             .await
             .expect_err("non-image .dng must fail with NoPreview");
         assert_eq!(err, RawPreviewError::NoPreview);
+    }
+
+    #[tokio::test]
+    async fn raw_prefers_largest_listed_tag_over_thumbnail() {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex};
+
+        let make_jpeg_payload = |marker: u8| {
+            let mut bytes = vec![0xFFu8, 0xD8, 0xFF, 0xE0, marker];
+            bytes.resize(MIN_RAW_PREVIEW_BYTES, marker);
+            bytes
+        };
+
+        let run_case = |tags: HashMap<&'static str, Vec<u8>>| async move {
+            let order = Arc::new(Mutex::new(Vec::<String>::new()));
+            let tags_ref = &tags;
+            let order_ref = Arc::clone(&order);
+            let res = extract_raw_preview_with(|tag_flag| {
+                let key = tag_flag.trim_start_matches('-').to_string();
+                let bytes = tags_ref.get(key.as_str()).cloned().unwrap_or_default();
+                let order_inner = Arc::clone(&order_ref);
+                async move {
+                    order_inner
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(tag_flag);
+                    Ok(bytes)
+                }
+            })
+            .await;
+            let queried = order
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            (res, queried)
+        };
+
+        // 1. When all tags including ThumbnailImage exist, JpgFromRaw wins first.
+        let mut all_tags = HashMap::new();
+        all_tags.insert("ThumbnailImage", make_jpeg_payload(0x11));
+        all_tags.insert("OtherImage", make_jpeg_payload(0x22));
+        all_tags.insert("PreviewImage", make_jpeg_payload(0x33));
+        all_tags.insert("JpgFromRaw", make_jpeg_payload(0x44));
+        let (res, queried) = run_case(all_tags).await;
+        let extracted = res.expect("JpgFromRaw must be selected");
+        assert_eq!(extracted.tag, "JpgFromRaw");
+        assert_eq!(extracted.bytes[4], 0x44);
+        assert_eq!(queried, vec!["-JpgFromRaw"]);
+
+        // 2. Without JpgFromRaw, PreviewImage is tried before OtherImage and ThumbnailImage.
+        let mut without_jpg = HashMap::new();
+        without_jpg.insert("ThumbnailImage", make_jpeg_payload(0x11));
+        without_jpg.insert("OtherImage", make_jpeg_payload(0x22));
+        without_jpg.insert("PreviewImage", make_jpeg_payload(0x33));
+        let (res, queried) = run_case(without_jpg).await;
+        let extracted = res.expect("PreviewImage must be selected");
+        assert_eq!(extracted.tag, "PreviewImage");
+        assert_eq!(extracted.bytes[4], 0x33);
+        assert_eq!(queried, vec!["-JpgFromRaw", "-PreviewImage"]);
+
+        // 3. With only OtherImage and ThumbnailImage, OtherImage wins and ThumbnailImage is never queried.
+        let mut only_other = HashMap::new();
+        only_other.insert("ThumbnailImage", make_jpeg_payload(0x11));
+        only_other.insert("OtherImage", make_jpeg_payload(0x22));
+        let (res, queried) = run_case(only_other).await;
+        let extracted = res.expect("OtherImage must be selected");
+        assert_eq!(extracted.tag, "OtherImage");
+        assert_eq!(extracted.bytes[4], 0x22);
+        assert_eq!(queried, vec!["-JpgFromRaw", "-PreviewImage", "-OtherImage"]);
+
+        // 4. With only ThumbnailImage present, NoPreview is returned and ThumbnailImage is never used.
+        let mut only_thumb = HashMap::new();
+        only_thumb.insert("ThumbnailImage", make_jpeg_payload(0x11));
+        let (res, queried) = run_case(only_thumb).await;
+        assert_eq!(res, Err(RawPreviewError::NoPreview));
+        assert_eq!(queried, vec!["-JpgFromRaw", "-PreviewImage", "-OtherImage"]);
     }
 }

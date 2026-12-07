@@ -4045,7 +4045,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_preview_extracted_once_for_thumb_grid_and_preview() {
+    async fn raw_preview_is_extracted_once_for_two_kinds() {
         let fix = setup_scanned_fixture(&[("not_an_image.txt", "shot.dng")]).await;
         let asset_id = first_asset_id(&fix.pool).await;
         let jpeg = std::fs::read(fixtures_dir().join("image_orientation_6.jpg")).expect("read jpg");
@@ -4070,6 +4070,30 @@ mod tests {
         assert!(!grid_bytes.is_empty() && !prev_bytes.is_empty());
         assert_eq!(extractor.calls(), 1, "raw preview must be extracted once");
         assert_eq!(proc.call_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn raw_thumbnail_comes_from_the_extracted_jpeg_and_is_upright() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "shot.dng")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let jpeg = std::fs::read(fixtures_dir().join("image_orientation_6.jpg")).expect("read jpg");
+        let extractor = FakeRawExtractor::returning_jpeg(jpeg);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            extractor.clone(),
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let _ = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await
+            .expect("thumb_grid");
+        assert_eq!(extractor.calls(), 1);
 
         // Resulting thumb_grid from orientation 6 JPEG (640x480 landscape -> portrait 192x256).
         let thumb_path = resolve_cache_path(
@@ -4083,7 +4107,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_preview_is_internal_and_never_served_by_url() {
+    async fn raw_preview_kind_is_not_servable_by_url() {
         let fix = setup_scanned_fixture(&[("not_an_image.txt", "shot.cr3")]).await;
         let asset_id = first_asset_id(&fix.pool).await;
         let jpeg = std::fs::read(fixtures_dir().join("image_orientation_1.jpg")).expect("read jpg");
@@ -4109,6 +4133,37 @@ mod tests {
         let resp = handle_protocol_request(Some(&svc), &http::Method::GET, &uri).await;
         assert_eq!(resp.status(), http::StatusCode::NOT_FOUND);
         assert!(resp.body().is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_preview_marks_error_and_is_not_retried() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "noprev.dng")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let extractor = FakeRawExtractor::returning_err(RawPreviewError::NoPreview);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            extractor.clone(),
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let first = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await;
+        assert_eq!(first, Err(ProtocolError::NotFound));
+        assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "error");
+        assert_eq!(extractor.calls(), 1);
+
+        // Once marked `error`, subsequent requests return 404 without re-running extraction.
+        let second = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await;
+        assert_eq!(second, Err(ProtocolError::NotFound));
+        assert_eq!(extractor.calls(), 1, "error RAW must not be retried");
     }
 
     #[tokio::test]
@@ -4166,35 +4221,111 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn raw_preview_timeout_and_exiftool_unavailable_return_503_without_marking_error() {
-        for err in [
-            RawPreviewError::Timeout,
-            RawPreviewError::ExifToolUnavailable,
-        ] {
-            let fix = setup_scanned_fixture(&[("not_an_image.txt", "slow.raf")]).await;
-            let asset_id = first_asset_id(&fix.pool).await;
-            let extractor = FakeRawExtractor::returning_err(err);
-            let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
-            let svc = DerivativeService::new_with_extractors(
-                fix.pool.clone(),
-                fix.cache_dir.clone(),
-                proc,
-                extractor,
-                GENERATION_TIMEOUT,
-                PROCESSOR_VERSION,
-                GENERATION_CONCURRENCY_LIMIT,
-            );
+    async fn exiftool_unavailable_does_not_mark_error() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "missing_tool.raf")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let extractor = FakeRawExtractor::returning_err(RawPreviewError::ExifToolUnavailable);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            extractor,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
 
-            let res = svc
-                .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
-                .await;
-            assert_eq!(res, Err(ProtocolError::ServiceUnavailable));
-            assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "present");
-        }
+        let res = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await;
+        assert_eq!(res, Err(ProtocolError::ServiceUnavailable));
+        assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "present");
     }
 
     #[tokio::test]
-    async fn raw_preview_follows_fingerprint_freshness_and_eviction() {
+    async fn exiftool_timeout_does_not_mark_error() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "slow.raf")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+        let extractor = FakeRawExtractor::returning_err(RawPreviewError::Timeout);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            extractor,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let res = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await;
+        assert_eq!(res, Err(ProtocolError::ServiceUnavailable));
+        assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "present");
+    }
+
+    #[tokio::test]
+    async fn small_embedded_preview_is_served_not_failed() {
+        let fix = setup_scanned_fixture(&[("not_an_image.txt", "tiny_preview.dng")]).await;
+        let asset_id = first_asset_id(&fix.pool).await;
+
+        // Build a valid 160x120 JPEG >= 4 KB (smaller than 256px thumb_grid and 2048px preview).
+        let mut rgb = vec![0u8; 160 * 120 * 3];
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        for px in &mut rgb {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            *px = (state & 0xFF) as u8;
+        }
+        let temp = tempdir().expect("tempdir");
+        let small_jpg_path = temp.path().join("small_160x120.jpg");
+        let vips = VipsImageProcessor::new().expect("VipsImageProcessor");
+        vips.write_rgb_jpeg(&rgb, 160, 120, &small_jpg_path, 95)
+            .expect("write small jpeg");
+        let small_bytes = std::fs::read(&small_jpg_path).expect("read small jpeg");
+        assert!(
+            small_bytes.len() >= crate::metadata::MIN_RAW_PREVIEW_BYTES,
+            "small JPEG must meet 4 KB floor (was {} bytes)",
+            small_bytes.len()
+        );
+
+        let extractor = FakeRawExtractor::returning_jpeg(small_bytes);
+        let proc = Arc::new(CountingProcessor::new(Duration::ZERO));
+        let svc = DerivativeService::new_with_extractors(
+            fix.pool.clone(),
+            fix.cache_dir.clone(),
+            proc,
+            extractor,
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let thumb = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await
+            .expect("small embedded preview thumb_grid must succeed");
+        let prev = svc
+            .get_or_generate(&asset_id, DerivativeKind::Preview)
+            .await
+            .expect("small embedded preview viewer preview must succeed");
+        assert!(!thumb.is_empty() && !prev.is_empty());
+        assert_eq!(asset_status_of(&fix.pool, &asset_id).await, "present");
+
+        let thumb_path = resolve_cache_path(
+            &fix.cache_dir,
+            &cache_relative_path(&asset_id, DerivativeKind::ThumbGrid),
+        );
+        let thumb_img =
+            libvips::VipsImage::new_from_file(thumb_path.to_str().unwrap()).expect("open webp");
+        assert_eq!((thumb_img.get_width(), thumb_img.get_height()), (160, 120));
+    }
+
+    #[tokio::test]
+    async fn raw_preview_row_is_evictable_and_regenerates() {
         let fix = setup_scanned_fixture(&[("not_an_image.txt", "cam.orf")]).await;
         let asset_id = first_asset_id(&fix.pool).await;
         let jpeg = std::fs::read(fixtures_dir().join("image_orientation_1.jpg")).expect("read jpg");
@@ -4230,10 +4361,14 @@ mod tests {
             .expect("regen after fingerprint change");
         assert_eq!(extractor.calls(), 2);
 
-        // Eviction tracks `raw_preview` bytes and removes it when old and over cap.
+        // Eviction tracks `raw_preview` bytes and removes old rows when over cap.
         let raw_path = resolve_cache_path(
             &fix.cache_dir,
             &cache_relative_path(&asset_id, DerivativeKind::RawPreview),
+        );
+        let thumb_path = resolve_cache_path(
+            &fix.cache_dir,
+            &cache_relative_path(&asset_id, DerivativeKind::ThumbGrid),
         );
         assert!(raw_path.exists());
         let mut conn = fix.pool.acquire().await.expect("acquire");
@@ -4241,6 +4376,10 @@ mod tests {
             .execute(&mut *conn)
             .await
             .expect("inflate raw size");
+        sqlx::query("UPDATE derivatives SET size_bytes = 25000000, last_used_at_ms = 200 WHERE kind = 'thumb_grid';")
+            .execute(&mut *conn)
+            .await
+            .expect("inflate thumb size");
         crate::database::set_cache_cap_bytes(&mut conn, 20_000_000, 10_000)
             .await
             .expect("set cap");
@@ -4250,8 +4389,18 @@ mod tests {
             .evict_if_over_cap_at(true, 1_000_000)
             .await
             .expect("evict");
-        assert!(report.evicted_rows >= 1);
+        assert_eq!(report.evicted_rows, 2);
         assert!(!raw_path.exists());
+        assert!(!thumb_path.exists());
+
+        // Requesting thumb_grid again after eviction regenerates both raw_preview and thumb_grid.
+        let regen = svc
+            .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+            .await
+            .expect("regen after eviction");
+        assert!(!regen.is_empty());
+        assert!(raw_path.exists());
+        assert_eq!(extractor.calls(), 3);
     }
 
     #[tokio::test]

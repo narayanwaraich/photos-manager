@@ -21,24 +21,35 @@ fn lock_mutex(mutex: &std::sync::Mutex<()>) -> std::sync::MutexGuard<'_, ()> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Reads the libvips process-wide error buffer, returning a copy of the
-/// current error text. If the buffer is empty or null, returns the fallback string.
+/// Reads and clears the libvips process-wide error buffer, returning a copy of
+/// the current error text (or `fallback` if empty or null).
 ///
-/// # Safety invariants
+/// # Concurrency & V1 model (verify before use, checked 2026-12-07)
 ///
-/// `vips_error_buffer_copy()` allocates a new string via `g_strdup` of the
-/// internal static NUL-terminated buffer (`vips_buf_all` in libvips `error.c`)
-/// and rewinds/clears it (`vips_buf_rewind`) atomically under `vips__global_lock`.
-/// The returned pointer is owned by the caller and must be freed exclusively
-/// with `bindings::g_free` (not `libc::free`, which would fail on Windows due
-/// to distinct CRT/GLib allocators).
+/// Per the libvips documentation ("Threading",
+/// <https://www.libvips.org/API/current/using-threads.html>):
+/// - *"Generally, libvips is threaded and thread-safe, with a few exceptions"*
+///   (only mutable drawing operations and `VipsRegion` are restricted; `VipsImage`
+///   values are immutable once constructed).
+/// - Errors are written to *"a single global error buffer shared by all threads"*,
+///   so text read from the buffer on one thread may come from another thread's failure.
 ///
-/// Thumbnail generation holds `VIPS_OP_MUTEX` across the full operation
-/// (decode, resize, WebP save, and error buffer read) to ensure that only
-/// one thumbnail operation runs at a time and cannot be clobbered by another
-/// thread. The remaining race window is limited to libvips calls outside
-/// `generate_thumbnail` that may write to the global error buffer; currently
-/// no other concurrent libvips calls exist in product code.
+/// Under **V1** (`VipsImageProcessor::new()` / `with_mutex_mode(true)`),
+/// `generate_derivative_atomic` runs `VipsImage::new_from_file`,
+/// `ops::thumbnail_with_opts`, and `ops::webpsave_with_opts` concurrently across up to
+/// `GENERATION_CONCURRENCY_LIMIT` worker threads without holding `VIPS_OP_MUTEX`.
+/// `VIPS_OP_MUTEX` is acquired only inside `clear_vips_error` after an operation fails
+/// to call `read_vips_error` and rewind the shared buffer (`vips_error_buffer_copy()`
+/// also locks `vips__global_lock` internally and frees via `bindings::g_free`).
+///
+/// **D28 guarantee:** `generate_derivative_atomic` (`src-tauri/src/image_pipeline/vips.rs`)
+/// discards the error text returned by `read_vips_error` and returns only typed
+/// `DerivativeGenError` variants (`OriginalUnreadable`, `DecodeFailed`, `TooManyPixels`,
+/// `IoFailed`). Those variants are mapped without any error text in
+/// `execute_generation_job` (`src-tauri/src/image_pipeline/derivatives.rs:1098-1109`),
+/// so no decision, log line, or response ever uses the shared global error text.
+/// (Legacy `generate_thumbnail` and `write_rgb_jpeg` still hold `VIPS_OP_MUTEX` across
+/// the full call.)
 fn read_vips_error(fallback: &str) -> String {
     // SAFETY: `vips_error_buffer_copy()` atomically copies and rewinds (clears)
     // the process-wide libvips error buffer under `vips__global_lock`.
