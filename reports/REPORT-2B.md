@@ -2,7 +2,7 @@
 
 **Branch:** `task/2B` · **Date:** 2026-12-08  
 **Final code commit:** `e607f9a` (`e607f9ac50bd3e11010f3d464ecafa3df4bf216e`)  
-**Report commit:** pending self-hash (see follow-up `[skip ci]` commit updating this line)  
+**Report commit:** `5790cae` (with follow-up `[skip ci]` commit recording this hash)  
 **Last green CI run:** [`47905137948`](https://github.com/narayanwaraich/photos-manager/actions/runs/47905137948) on `e607f9ac50bd3e11010f3d464ecafa3df4bf216e` (all 3 jobs green: `Security & License check (cargo deny)` 54s, `macos-arm64` 5m55s, `windows-x64` 8m27s)  
 **Effort (owner-reported):** high  
 
