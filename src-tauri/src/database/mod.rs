@@ -215,10 +215,36 @@ pub async fn set_auto_scan(
     Ok(())
 }
 
+/// SQLite memory-mapped I/O limit per connection (256 MiB).
+///
+/// Chosen by D53 and D54 from the benchmark in `src-tauri/src/bench/mod.rs`
+/// (variant `mmap256`; Windows laptop worst p50 across four runs for the
+/// window at offset 99,800 on 100,000 assets: 3,566 ms with SQLite defaults
+/// against 342 ms with this setting).
+///
+/// Documented caveats of memory-mapped I/O
+/// (verify before use; checked 2026-12-08 against https://www.sqlite.org/mmap.html
+/// and https://www.sqlite.org/pragma.html#pragma_mmap_size; re-fetched 2026-12-09):
+/// - An I/O error on a mapped file cannot be caught by SQLite and "results in a
+///   program crash" if the application does not catch the signal.
+/// - Requires an operating system with a unified buffer cache; where that is
+///   buggy it "can lead to corrupt databases" (the page names OpenBSD as a
+///   system where mapping is disabled by capping the upper bound to zero, and
+///   does not confirm macOS or Windows unified buffer cache behavior by itself).
+/// - On Windows a mapped file cannot be truncated, so a `VACUUM` or
+///   `auto_vacuum` size reduction silently fails there, leaving unused space
+///   at the end of the file (nothing in `src-tauri/src` or `src-tauri/migrations`
+///   uses `VACUUM` or `auto_vacuum`).
+/// - Performance does not always increase for every workload, and `PRAGMA mmap_size`
+///   cannot exceed the compile-time `SQLITE_MAX_MMAP_SIZE` or start-time
+///   `sqlite3_config(SQLITE_CONFIG_MMAP_SIZE)` hard upper bound.
+pub const SQLITE_MMAP_SIZE_BYTES: i64 = 268_435_456;
+
 /// Creates a SQLite connection pool configured according to spec §5.1:
 /// - WAL journal mode
 /// - Foreign keys enabled on every connection
 /// - Busy timeout configured (5000 ms)
+/// - Memory-mapped I/O limit configured (`PRAGMA mmap_size = 268435456`, 256 MiB)
 /// - Versioned migrations applied
 /// - Platform guard validated
 pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, CatalogueError> {
@@ -227,7 +253,8 @@ pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, CatalogueError> {
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .foreign_keys(true)
-        .busy_timeout(std::time::Duration::from_millis(5000));
+        .busy_timeout(std::time::Duration::from_millis(5000))
+        .pragma("mmap_size", SQLITE_MMAP_SIZE_BYTES.to_string());
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -1909,6 +1936,36 @@ mod tests {
         assert!(cols.contains(&"last_used_at_ms"));
 
         assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn init_pool_sets_mmap_size_on_every_pool_connection() {
+        assert_eq!(SQLITE_MMAP_SIZE_BYTES, 268_435_456);
+
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        let db_path = temp_dir.path().join("mmap_size_test.db");
+        let pool = init_pool(&db_path).await.expect("Failed to init pool");
+
+        // Acquire all 5 connections allowed by the pool simultaneously and keep
+        // them alive until every connection has been checked.
+        let mut conns = Vec::with_capacity(5);
+        for _ in 0..5 {
+            conns.push(pool.acquire().await.expect("Failed to acquire connection"));
+        }
+        assert_eq!(conns.len(), 5);
+
+        for conn in &mut conns {
+            let (mmap_size,): (i64,) = sqlx::query_as("PRAGMA mmap_size;")
+                .fetch_one(&mut **conn)
+                .await
+                .expect("Failed to fetch PRAGMA mmap_size");
+            assert_eq!(mmap_size, SQLITE_MMAP_SIZE_BYTES);
+        }
+
+        // Return all connections and close the pool before `temp_dir` drops so
+        // mapped database handles are released on Windows.
+        drop(conns);
+        pool.close().await;
     }
 
     async fn assert_cascading_foreign_keys_have_leftmost_index(pool: &SqlitePool) {
