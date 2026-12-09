@@ -2,7 +2,7 @@
 
 **Branch:** `task/2B` · **Date:** 2026-12-08  
 **Final code commit:** `fe0a3e1` (`fe0a3e156d389e1bb71a64cd96472f4381db497b`) — Amendment 37 E1 (prior `e607f9a`)  
-**Report commit:** pending self-hash (see follow-up `[skip ci]` commit recording E2 hash; prior `5790cae`)  
+**Report commit:** `20b0264` (`20b0264e03acb348f7a45f9851c5bc1286acbfb6`, with follow-up `[skip ci]` commit recording this hash; prior `5790cae`)  
 **Last green CI run:** [`48220089786`](https://github.com/narayanwaraich/photos-manager/actions/runs/48220089786) on `fe0a3e156d389e1bb71a64cd96472f4381db497b` (all 3 jobs green: `Security & License check (cargo deny)` 47s, `macos-arm64` 5m51s, `windows-x64` 8m40s)  
 **Effort (owner-reported):** high  
 
@@ -1186,7 +1186,7 @@ cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- 
 ### A37.1 Commits and CI runs
 
 - **E1 (code & tests):** `fe0a3e1` (`fe0a3e156d389e1bb71a64cd96472f4381db497b`) — adds `SQLITE_MMAP_SIZE_BYTES` (`268_435_456`), `.pragma("mmap_size", SQLITE_MMAP_SIZE_BYTES.to_string())` and one doc line in `init_pool`, and `init_pool_sets_mmap_size_on_every_pool_connection` in `src-tauri/src/database/mod.rs`.
-- **E2 (report):** pending self-hash (see follow-up `[skip ci]` commit recording E2 hash)
+- **E2 (report):** `20b0264` (`20b0264e03acb348f7a45f9851c5bc1286acbfb6`, with follow-up `[skip ci]` commit recording this hash)
 
 Raw `gh run list --branch task/2B --limit 3 --json databaseId,conclusion,displayTitle,headSha` and per-job conclusions for E1 run `48220089786`:
 
