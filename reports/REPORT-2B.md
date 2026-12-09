@@ -1,9 +1,9 @@
 # REPORT-2B: Speed at scale, thumbnail queue, cache size cap, folder tree & arrow keys, RAW Tier 1
 
 **Branch:** `task/2B` · **Date:** 2026-12-08  
-**Final code commit:** `e607f9a` (`e607f9ac50bd3e11010f3d464ecafa3df4bf216e`)  
-**Report commit:** `5790cae` (with follow-up `[skip ci]` commit recording this hash)  
-**Last green CI run:** [`47905137948`](https://github.com/narayanwaraich/photos-manager/actions/runs/47905137948) on `e607f9ac50bd3e11010f3d464ecafa3df4bf216e` (all 3 jobs green: `Security & License check (cargo deny)` 54s, `macos-arm64` 5m55s, `windows-x64` 8m27s)  
+**Final code commit:** `fe0a3e1` (`fe0a3e156d389e1bb71a64cd96472f4381db497b`) — Amendment 37 E1 (prior `e607f9a`)  
+**Report commit:** pending self-hash (see follow-up `[skip ci]` commit recording E2 hash; prior `5790cae`)  
+**Last green CI run:** [`48220089786`](https://github.com/narayanwaraich/photos-manager/actions/runs/48220089786) on `fe0a3e156d389e1bb71a64cd96472f4381db497b` (all 3 jobs green: `Security & License check (cargo deny)` 47s, `macos-arm64` 5m51s, `windows-x64` 8m40s)  
 **Effort (owner-reported):** high  
 
 **Commit line counts (`git show --stat`):**
@@ -1176,3 +1176,192 @@ cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- 
 3. **Opaque DB blobs for OS paths (`native_to_blob` / `blob_to_native`)**: Paths are UTF-8 on macOS and UTF-16LE on Windows, so converting `Path` via `native_to_blob` keeps fixture paths valid on Windows CI where raw `.as_bytes()` produces garbled UTF-16 ([derivatives.rs](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/image_pipeline/derivatives.rs#L3274)).
 4. **SQLite `CROSS JOIN` plan control**: Replacing `JOIN` with `CROSS JOIN` fixes the join order so SQLite iterates a tiny recursive `subtree` CTE first and probes `idx_files_folder_mtime` instead of scanning 100k rows ([assets.rs](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/database/assets.rs#L307)).
 5. **Higher-order async tag fetcher (`extract_raw_preview_with`)**: Passing an async closure `F: FnMut(String) -> Fut` lets production code spawn ExifTool while unit tests inject an in-memory tag map over the exact same tag-priority loop ([mod.rs](file:///Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri/src/metadata/mod.rs#L73)).
+
+---
+
+## Amendment 37
+
+**Date:** 2026-12-09 · **Decision implemented:** D53 applied / D54 (`mmap256`, `SQLITE_MMAP_SIZE_BYTES = 268_435_456`)
+
+### A37.1 Commits and CI runs
+
+- **E1 (code & tests):** `fe0a3e1` (`fe0a3e156d389e1bb71a64cd96472f4381db497b`) — adds `SQLITE_MMAP_SIZE_BYTES` (`268_435_456`), `.pragma("mmap_size", SQLITE_MMAP_SIZE_BYTES.to_string())` and one doc line in `init_pool`, and `init_pool_sets_mmap_size_on_every_pool_connection` in `src-tauri/src/database/mod.rs`.
+- **E2 (report):** pending self-hash (see follow-up `[skip ci]` commit recording E2 hash)
+
+Raw `gh run list --branch task/2B --limit 3 --json databaseId,conclusion,displayTitle,headSha` and per-job conclusions for E1 run `48220089786`:
+
+```json
+[
+  {
+    "conclusion": "success",
+    "databaseId": 48220089786,
+    "displayTitle": "perf(2B): set SQLite PRAGMA mmap_size to 256 MiB in init_pool (D53/D54)",
+    "headSha": "fe0a3e156d389e1bb71a64cd96472f4381db497b"
+  },
+  {
+    "conclusion": "success",
+    "databaseId": 47905137948,
+    "displayTitle": "fix(2B): document V1 threading/D28, add task-named RAW tests and tag-…",
+    "headSha": "e607f9ac50bd3e11010f3d464ecafa3df4bf216e"
+  },
+  {
+    "conclusion": "cancelled",
+    "databaseId": 47904285326,
+    "displayTitle": "CI & Packaging Matrix",
+    "headSha": "e607f9ac50bd3e11010f3d464ecafa3df4bf216e"
+  }
+]
+```
+
+Per-job conclusions on run `48220089786` (`gh run view 48220089786 --json jobs`):
+- `windows-x64` (`148017746667`): `success` (`2026-12-09T03:20:16Z` -> `2026-12-09T03:28:56Z`, 8m40s)
+- `macos-arm64` (`148017746922`): `success` (`2026-12-09T03:20:16Z` -> `2026-12-09T03:26:07Z`, 5m51s)
+- `Security & License check (cargo deny)` (`148017747094`): `success` (`2026-12-09T03:20:16Z` -> `2026-12-09T03:21:03Z`, 47s)
+
+### A37.2 Claims table
+
+| Claim | Evidence | Where |
+|---|---|---|
+| `SQLITE_MMAP_SIZE_BYTES = 268_435_456` and `.pragma("mmap_size", ...)` added to `init_pool`; no other pragma changed | `git diff 3ea4026..fe0a3e1` shows only `src-tauri/src/database/mod.rs` (`+58/-1`) | `src-tauri/src/database/mod.rs:241-258`, A37.4 |
+| `init_pool_sets_mmap_size_on_every_pool_connection` acquires 5 simultaneous connections, checks `PRAGMA mmap_size == 268_435_456` on all 5, and closes the pool | Raw passing test run on macOS + CI `macos-arm64` & `windows-x64` green | `src-tauri/src/database/mod.rs:1941-1969`, A37.3 |
+| Mutation MA37 (removing `.pragma("mmap_size", ...)` in `init_pool`) fails `init_pool_sets_mmap_size_on_every_pool_connection` (`left: 0`, `right: 268435456`) and passes again after revert | Raw failing and reverted passing outputs | A37.3 |
+| `pnpm verify` passed on macOS on E1 (`295 passed; 0 failed; 11 ignored`, 5 ExifTool, 50 frontend, `tsc`, `eslint`, `vite build`, `AGENTS.md` 7,439 chars) | Raw `reports/logs/verify-2026-12-09.txt` lines & tail | A37.3 |
+| CI run `48220089786` on E1 (`fe0a3e156d389e1bb71a64cd96472f4381db497b`) completed `success` on `windows-x64` (`148017746667`), `macos-arm64` (`148017746922`), and `cargo deny` (`148017747094`) before E2 started | `gh run list` & `gh run view 48220089786 --json jobs` | A37.1 |
+| Zero production `unwrap`, `expect`, or `panic!` hits in `src-tauri/src/database/mod.rs` (168 hits all inside `#[cfg(test)] mod tests`) | Python AST/line scan + `grep` of `src-tauri/src/database/mod.rs` | A37.4 |
+| All three documented mmap caveats verified against live SQLite docs (`mmap.html`, `pragma.html#pragma_mmap_size`); 0 `VACUUM` hits in `src-tauri/src` and `src-tauri/migrations` | `curl -fsSL` of both SQLite pages (2026-12-09) + `grep -rni "vacuum"` | A37.6 |
+| Laptop `REQUIRE_HEIC=1 pnpm verify`, owner's manual 100k grey-time check on both machines, and Mac numbers on final code are not done by the agent | Explicit owner/orchestrator boundary; nothing here claims them | A37.7 |
+
+### A37.3 Test, mutation MA37, and `pnpm verify` outputs (macOS)
+
+New test passing before MA37:
+
+```text
+$ cargo test --manifest-path src-tauri/Cargo.toml init_pool_sets_mmap_size_on_every_pool_connection -- --nocapture
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.70s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-3abf6664b75c2142)
+
+running 1 test
+test database::tests::init_pool_sets_mmap_size_on_every_pool_connection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 305 filtered out; finished in 0.03s
+```
+
+Mutation MA37 (removed `.pragma("mmap_size", SQLITE_MMAP_SIZE_BYTES.to_string())` from `init_pool` in `src-tauri/src/database/mod.rs`), failing test `database::tests::init_pool_sets_mmap_size_on_every_pool_connection`:
+
+```text
+$ cargo test --manifest-path src-tauri/Cargo.toml --lib init_pool_sets_mmap_size_on_every_pool_connection -- --nocapture
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.21s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-3abf6664b75c2142)
+
+running 1 test
+
+thread 'database::tests::init_pool_sets_mmap_size_on_every_pool_connection' (13964971) panicked at src/database/mod.rs:1961:13:
+assertion `left == right` failed
+  left: 0
+ right: 268435456
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test database::tests::init_pool_sets_mmap_size_on_every_pool_connection ... FAILED
+
+failures:
+
+failures:
+    database::tests::init_pool_sets_mmap_size_on_every_pool_connection
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 305 filtered out; finished in 0.01s
+```
+
+Reverted MA37 and re-ran passing:
+
+```text
+$ cargo test --manifest-path src-tauri/Cargo.toml --lib init_pool_sets_mmap_size_on_every_pool_connection -- --nocapture
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.27s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-3abf6664b75c2142)
+
+running 1 test
+test database::tests::init_pool_sets_mmap_size_on_every_pool_connection ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 305 filtered out; finished in 0.01s
+```
+
+`pnpm verify` on macOS (`reports/logs/verify-2026-12-09.txt` test summary line and raw tail):
+
+```text
+test result: ok. 295 passed; 0 failed; 11 ignored; 0 measured; 0 filtered out; finished in 6.99s
+...
+✔ overscan_nearest_first (0.076166ms)
+✔ unloaded_rows_are_skipped (0.051917ms)
+✔ capped_at_600 (0.229333ms)
+ℹ tests 50
+ℹ suites 0
+ℹ pass 50
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 318.768209
+
+✓ PASSED: frontend unit tests
+
+======================================================
+STEP: AGENTS.md length check (< 12,000 characters)
+======================================================
+
+AGENTS.md character count: 7439
+✓ PASSED: AGENTS.md character count is under 12,000
+
+======================================================
+ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!
+======================================================
+```
+
+### A37.4 Diff stat (excluding sync commits) and `unwrap`/`expect`/`panic!` scan
+
+Between the previous report head `64809cf` and E1 `fe0a3e1`, the owner merged three sync commits onto `task/2B`: `4772e9c` (`docs: sync-37 ... [skip ci]`), `3545d8f` (`docs: sync-38 ... [skip ci]`), and `3ea4026` (`merge main (sync-37 and sync-38 docs) into task/2B [skip ci]`). Excluding those three sync commits, `git diff --stat 3ea4026..HEAD` is:
+
+```text
+ reports/REPORT-2B.md          | 195 +++++++++++++++++++++++++++++++++++++++++-
+ src-tauri/src/database/mod.rs |  59 ++++++++++++-
+ 2 files changed, 250 insertions(+), 4 deletions(-)
+```
+
+Scan of `src-tauri/src/database/mod.rs` for `unwrap(`, `expect(`, `panic!(` (all 4 newly added `expect(` calls are at lines 1945, 1947, 1953, and 1961 inside `#[cfg(test)] mod tests`, labelled `[test]`; lines 47, 119, and 156 use non-panicking `.unwrap_or(...)`):
+
+```text
+$ python3 -c '
+import pathlib, re
+p = pathlib.Path("src-tauri/src/database/mod.rs")
+lines = p.read_text().splitlines()
+mod_test_line = next(i for i, l in enumerate(lines, 1) if l.strip() == "#[cfg(test)]")
+pat = re.compile(r"(unwrap\(|expect\(|panic!\()")
+prod, test = [], []
+for i, l in enumerate(lines, 1):
+    if pat.search(l):
+        (test if i >= mod_test_line else prod).append((i, l.strip()))
+print(f"file={p} mod_test_line={mod_test_line} prod_hits={len(prod)} test_hits={len(test)}")
+for i, s in prod:
+    print(f"{i}: {s} [production]")
+if not prod:
+    print("0 production hits of unwrap(/expect(/panic!(")
+print(f"All {len(test)} hits are at lines {test[0][0]}..={test[-1][0]} (>= mod_test_line {mod_test_line}) [test]")
+'
+file=src-tauri/src/database/mod.rs mod_test_line=294 prod_hits=0 test_hits=168
+0 production hits of unwrap(/expect(/panic!(
+All 168 hits are at lines 305..=2035 (>= mod_test_line 294) [test]
+```
+
+### A37.5 Benchmark note
+
+From this commit the benchmark's variant `default` means "SQLite's own defaults", not "what the app does", because `bench/mod.rs` builds its own pool (it was not changed on purpose; REVIEW-2B-38 G2).
+
+### A37.6 SQLite documentation check (`mmap.html` and `pragma.html#pragma_mmap_size`)
+
+Fetched `https://www.sqlite.org/mmap.html` and `https://www.sqlite.org/pragma.html#pragma_mmap_size` directly on 2026-12-09 (`curl -fsSL`):
+- All three caveats in Amendment 37 item 1 match the live pages: (a) an I/O error on a mapped file cannot be caught by SQLite and causes a signal that "results in a program crash" if uncaught; (b) memory-mapped I/O requires a unified buffer cache, buggy implementations "can lead to corrupt databases", and SQLite automatically sets the hard upper bound to zero on platforms such as OpenBSD (the pages do not confirm macOS or Windows unified buffer cache behavior by themselves); (c) Windows cannot truncate a memory-mapped file, so `VACUUM` or `auto_vacuum` size reduction silently fails there, leaving unused space at the end of the file (`grep -rni "vacuum" src-tauri/src src-tauri/migrations` returned 0 hits).
+- Two additional details from those pages are included in the doc comment of `SQLITE_MMAP_SIZE_BYTES`: `mmap.html` notes that performance does not always increase on every workload, and `pragma.html#pragma_mmap_size` states that `PRAGMA mmap_size` cannot raise the limit above `SQLITE_MAX_MMAP_SIZE` or `sqlite3_config(SQLITE_CONFIG_MMAP_SIZE)` and may be a no-op if changed while statements are running concurrently on a connection (avoided by setting it at pool connection creation via `SqliteConnectOptions::pragma`).
+
+### A37.7 Not done by the agent
+
+The laptop's `REQUIRE_HEIC=1 pnpm verify` on the final commit, the owner's manual check of the grey time at 100,000 photos on both machines, and the Mac's numbers on the final code are the owner's and the orchestrator's, and nothing in this report claims them.
