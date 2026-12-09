@@ -109,15 +109,21 @@ Tagged discriminated union on the `kind` field:
 
 ### Catalogue Commands (`src-tauri/src/commands/catalog.rs`)
 
-1. **`list_assets(request: { rootId?: string, cursor?: string, limit?: number }) -> Result<ListAssetsResponse, IpcError>`**
-   - Default `limit`: 200; hard maximum: 1000 (values outside `1..=1000` are clamped, not rejected).
-   - Keyset pagination ordered by `(files.modified_at_ms DESC, files.id DESC)` using index `idx_files_mtime`, over assets with `status IN ('present', 'error')`, primary file `status != 'missing'`, and root `status != 'removed'`.
+1. **`count_assets(filter: { rootId?: string, folderId?: string }) -> Result<number, IpcError>`**
+   - Returns the exact visible asset count matching `filter` using the same visibility predicate as `list_assets`. If both `folderId` and `rootId` are set, `folderId` wins (recursive subtree of non-missing folders under active/offline roots). Invalid IDs return `invalid_request`; an unknown or missing `folderId` returns `0`.
+
+2. **`list_assets(request: { rootId?: string, folderId?: string, cursor?: string, offset?: number, limit?: number }) -> Result<ListAssetsResponse, IpcError>`**
+   - Default `limit`: 200; hard maximum: 1000 (values outside `1..=1000` are clamped, not rejected). `cursor` and `offset` are mutually exclusive (`invalid_request`).
+   - Ordered by `(files.modified_at_ms DESC, files.id DESC)` over assets with `status IN ('present', 'error')`, primary file `status != 'missing'`, and root `status != 'removed'`. If `folderId` is set, filters recursively to that folder's non-missing subtree using `DirectFolder` (`idx_files_folder_mtime`), `SmallSubtree` (`subtree -> idx_files_folder_mtime`, `<= 2000` files), or `HugeSubtree` (`idx_files_mtime` filtered by `subtree`). `folderId` wins over `rootId`.
    - Offline roots' assets remain listed with `available: false` (spec §14.2).
    - `cursor` is an opaque token (`c1_<hex>`) never constructed by the frontend; an unparseable cursor returns `invalid_cursor`.
-   - Item DTO: `{ assetId, name, format, available, hasError, version }` (`version` is `files.modified_at_ms` used only for `?v=`). Zero filesystem paths cross IPC.
+   - Item DTO: `{ assetId, rootId, name, format, available, hasError, version }` (`version` is `files.modified_at_ms` used only for `?v=`). Zero filesystem paths cross IPC.
 
-2. **`get_asset(assetId: string) -> Result<AssetDetail, IpcError>`**
+3. **`get_asset(assetId: string) -> Result<AssetDetail, IpcError>`**
    - Returns `{ assetId, name, format, sizeBytes, modifiedAtMs, rootName, available, hasError, version }`, or `not_found`. Zero filesystem paths cross IPC.
+
+4. **`list_folders(rootId: string) -> Result<FolderTreeNode[], IpcError>`**
+   - Returns all non-missing folders (excluding the root row itself) for `rootId`, ordered by `parent_id NULLS FIRST, name COLLATE NOCASE, id`, with `{ folderId, parentId, name, assetCount, subtreeCount }`. Root-level top folders have `parentId: null`. Zero filesystem paths cross IPC.
 
 ### On-Demand Derivative Serving (`asset-thumb` Protocol)
 
@@ -134,12 +140,27 @@ Tagged discriminated union on the `kind` field:
   - Unreadable original / non-Active root returns `404` with empty body and never marks `assets.status = 'error'`. Fresh cached derivatives continue to serve when a root is offline.
   - Decode failure on a readable file sets `assets.status = 'error'`, returns `404`, and is not retried until a scan observes a changed fingerprint (which resets status to `present`).
   - Images exceeding 200 megapixels are refused via header-only inspection before pixel decoding.
-  - Process-wide limit of 2 waiting-and-running generations (and `VIPS_OP_MUTEX` inside libvips) with a 30 s per-generation timeout (`503` without marking `error`; permit stays held until the blocking libvips call finishes because a blocking libvips call cannot be killed).
+  - Process-wide limit of 4 parallel worker slots (`GENERATION_CONCURRENCY_LIMIT = 4`, chosen by A2(k) benchmark on 2–6 MB JPEGs: V1 narrow error-clear mutex gave +68.5% at 2 workers over V0, and 4 workers reached 133.89/s vs 74.48/s at 2 workers) with a 30 s per-generation timeout (`503` without marking `error`; worker slot stays held until the blocking libvips call finishes because a blocking libvips call cannot be killed).
   - Concurrent requests for the same `(asset_id, kind)` share one detached generation; aborting a WebView request does not cancel the generation.
+  - **Priority queue & wanted-set drops (TASK-2B A2 f–j):**
+    - `set_wanted_thumbnails({ seq, ids }) -> Result<(), IpcError>`: accepts up to 600 UUID asset IDs in display priority order (visible rows first, then nearest overscan rows) and an increasing `seq`. Non-increasing `seq` calls are ignored with `Ok(())`; invalid UUIDs or `> 600` IDs return `invalid_request` and store nothing. Pure in-memory state; returns immediately.
+    - `get_thumbnail_stats() -> Result<ThumbnailStats, IpcError>`: returns numeric queue counters (`requested`, `started`, `completed`, `dropped`, `failed`, `queuedNow`, `queuedMax`); zero IDs or paths.
+    - **Queue ordering:** (1) `preview` requests (newest first), (2) `thumb_grid` requests that arrived after the latest wanted set and are not in it yet (newest first), (3) `thumb_grid` requests in the latest wanted set by list position.
+    - **Drops:** Unstarted `thumb_grid` generations that arrived before/at the latest wanted set and are absent from it are dropped immediately with `503 Service Unavailable` (never marked `error`, never cached). Started generations finish and are cached; `preview` requests are never dropped.
 
-### Honest Limits (TASK-2A)
+- **Cache size cap & LRU eviction (TASK-2B B n–r):**
+  - `get_cache_info() -> Result<{ usedBytes, capBytes }, IpcError>` and `set_cache_cap({ capBytes }) -> Result<{ usedBytes, capBytes }, IpcError>`.
+  - Decimal units: default cap `5_000_000_000` (5 GB); accepted range `20_000_000..=1_000_000_000_000` (out-of-range returns `size_out_of_range`).
+  - Last-use timestamps are batched in memory and flushed in one transaction at most every 30 s, before eviction, and on clean exit.
+  - Eviction removes least recently used derivatives (`last_used_at_ms`, `id`) down to 90% of cap, skipping rows used in the last 60 s and keys in flight, deleting the file first and then the DB row (never touching paths outside `<cache_dir>/derivatives/`). Evicting a thumbnail of an on-screen tile simply causes it to be regenerated on the next request.
 
-- **Serial libvips generation:** `VIPS_OP_MUTEX` still serialises thumbnail generation one at a time inside libvips (parallel benchmark and tuning come in TASK-2B).
-- **First view speed:** The first view of a large uncached folder is slow while thumbnails are generated on demand; subsequent views serve directly from cache.
-- **No cache size cap yet:** Cache size cap and LRU eviction come in TASK-2B.
-- **UI scope:** The Phase 2A grid and viewer support folder filtering, manual windowing, and keyboard navigation (`Esc`, `ArrowLeft`, `ArrowRight`); timeline scrubber, search, folder tree, zoom/pan, and filmstrip are out of scope for 2A.
+- **RAW Tier 1 embedded preview extraction (TASK-2B D u–z):**
+  - RAW extensions (`dng`, `cr2`, `cr3`, `nef`, `arw`, `raf`, `orf`, `rw2`) extract an embedded JPEG preview via ExifTool (`-b -m`, paths via stdin `-@ -`, concurrency semaphore = 2) in order `JpgFromRaw` -> `PreviewImage` -> `OtherImage` (never `ThumbnailImage`), verified `>= 4096` bytes with `FF D8` JPEG header and `<= 64 MB`.
+  - Cached internally under `derivatives/raw_preview/<first2>/<asset_id>.jpg` (`raw_preview` is never accepted or served by `asset-thumb` URLs, which return `404`), guarded per-asset so `thumb_grid` and `preview` share one extraction and `raw_preview` participates in fingerprint freshness and LRU eviction.
+  - Missing preview marks `assets.status = 'error'` and returns `404`; ExifTool timeouts or missing executable return `503` without marking `error`. Thumbnailing relies on the extracted JPEG preview's own EXIF orientation (`no_rotate: false`).
+
+### Honest Limits (TASK-2A / TASK-2B A1–D)
+
+- **No background pre-generation job:** Thumbnails are generated only when requested by the grid or viewer; there is still no background pre-generation job.
+- **First view speed:** The first view of a large uncached folder generates visible tiles on demand; subsequent views serve directly from cache.
+- **RAW scope:** Tier 1 RAW uses the embedded JPEG preview only (`NoPreview` fails with `error` + `404` without falling back to full demosaicing).

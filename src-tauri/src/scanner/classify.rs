@@ -46,6 +46,12 @@ fn canonical_image_format(ext: &str) -> &'static str {
     }
 }
 
+/// Returns `true` when `ext` (with or without a leading `.`) is a supported Tier 1 RAW extension.
+pub fn is_raw_extension(ext: &str) -> bool {
+    let clean = ext.trim_start_matches('.').to_ascii_lowercase();
+    RAW_EXTENSIONS.contains(&clean.as_str())
+}
+
 /// Classifies a file name by its extension (case-insensitive).
 pub fn classify(name: &str) -> Class {
     let ext = match Path::new(name).extension().and_then(|s| s.to_str()) {
@@ -162,6 +168,9 @@ mod tests {
         assert_eq!(classify("photo.RAF"), Class::Raw("raf".to_string()));
         assert_eq!(classify("photo.orf"), Class::Raw("orf".to_string()));
         assert_eq!(classify("photo.rw2"), Class::Raw("rw2".to_string()));
+        assert!(is_raw_extension("dng"));
+        assert!(is_raw_extension(".CR3"));
+        assert!(!is_raw_extension("jpg"));
     }
 
     #[test]

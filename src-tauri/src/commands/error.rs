@@ -70,6 +70,7 @@ pub const ALL_CODES: &[&str] = &[
     "relocate_content_mismatch",
     "volume_case_changed",
     "invalid_cursor",
+    "invalid_request",
     "internal",
 ];
 
@@ -82,7 +83,7 @@ pub fn fixed_message_for_code(code: &str) -> &'static str {
             "The photo catalogue was created on a different operating system and cannot be opened directly."
         }
         "not_found" => "The requested entity was not found in the catalogue.",
-        "size_out_of_range" => "The file size exceeds the maximum supported 63-bit range.",
+        "size_out_of_range" => "The requested size is outside the supported range.",
         "database" => "A database error occurred.",
         "database_migration" => "A database migration error occurred.",
         "path_not_unicode" => "The path contains invalid Unicode or an unpaired surrogate.",
@@ -165,6 +166,7 @@ pub fn fixed_message_for_code(code: &str) -> &'static str {
             "This drive now treats upper and lower case in names differently than when it was first added. Remove its folders from the app first, then add them again."
         }
         "invalid_cursor" => "The pagination cursor is invalid.",
+        "invalid_request" => "The request parameters are invalid.",
         _ => "An internal application error occurred.",
     }
 }
@@ -700,6 +702,7 @@ mod tests {
         emitted_codes.insert("root_offline");
         emitted_codes.insert("root_volume_changed");
         emitted_codes.insert("invalid_cursor");
+        emitted_codes.insert("invalid_request");
         emitted_codes.insert("internal");
 
         // Verify ALL_CODES has no stale entries that no error type emits
@@ -741,6 +744,11 @@ mod tests {
         let ipc: IpcError = invalid_cursor.into();
         assert_eq!(ipc.code, "invalid_cursor");
         assert_eq!(ipc.message, fixed_message_for_code("invalid_cursor"));
+
+        let invalid_req = crate::commands::CatalogError::InvalidRequest;
+        let ipc_req: IpcError = invalid_req.into();
+        assert_eq!(ipc_req.code, "invalid_request");
+        assert_eq!(ipc_req.message, fixed_message_for_code("invalid_request"));
 
         let not_found = crate::commands::CatalogError::NotFound;
         let ipc_nf: IpcError = not_found.into();

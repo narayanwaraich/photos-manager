@@ -13,11 +13,18 @@ import {
   type RelocateRootResult,
   RemoveRootPreviewSchema,
   type RemoveRootPreview,
+  type AssetFilter,
   type ListAssetsRequest,
   ListAssetsResponseSchema,
   type ListAssetsResponse,
   AssetDetailSchema,
   type AssetDetail,
+  ThumbnailStatsSchema,
+  type ThumbnailStats,
+  CacheInfoSchema,
+  type CacheInfo,
+  FolderTreeNodeSchema,
+  type FolderTreeNode,
   StartScanResultSchema,
   type StartScanResult,
   ScanEventSchema,
@@ -157,7 +164,16 @@ export async function setAutoScan(enabled: boolean): Promise<CommandResult<boole
 }
 
 /**
- * Lists catalog assets with keyset pagination (default 200, max 1000).
+ * Counts catalog assets matching an optional filter (TASK-2B A1 c).
+ */
+export async function countAssets(
+  filter: AssetFilter = {},
+): Promise<CommandResult<number>> {
+  return invokeCommand("count_assets", { filter }, z.number().int().nonnegative());
+}
+
+/**
+ * Lists catalog assets with keyset pagination or offset windowing (default 200, max 1000).
  */
 export async function listAssets(
   request: ListAssetsRequest = {},
@@ -170,4 +186,44 @@ export async function listAssets(
  */
 export async function getAsset(assetId: string): Promise<CommandResult<AssetDetail>> {
   return invokeCommand("get_asset", { assetId }, AssetDetailSchema);
+}
+
+/**
+ * Updates the in-memory wanted thumbnail priority list (at most 600 asset IDs).
+ */
+export async function setWantedThumbnails(
+  seq: number,
+  ids: string[],
+): Promise<CommandResult<null>> {
+  return invokeCommand("set_wanted_thumbnails", { seq, ids }, z.null());
+}
+
+/**
+ * Reads numeric thumbnail queue counters (dev strip / diagnostics; zero paths or IDs).
+ */
+export async function getThumbnailStats(): Promise<CommandResult<ThumbnailStats>> {
+  return invokeCommand("get_thumbnail_stats", undefined, ThumbnailStatsSchema);
+}
+
+/**
+ * Reads thumbnail cache usage and configured cap in decimal bytes.
+ */
+export async function getCacheInfo(): Promise<CommandResult<CacheInfo>> {
+  return invokeCommand("get_cache_info", undefined, CacheInfoSchema);
+}
+
+/**
+ * Updates the thumbnail cache cap (20 MB ..= 1 TB decimal) and triggers eviction if over cap.
+ */
+export async function setCacheCap(capBytes: number): Promise<CommandResult<CacheInfo>> {
+  return invokeCommand("set_cache_cap", { capBytes }, CacheInfoSchema);
+}
+
+/**
+ * Lists non-missing folders for one library root with direct and recursive subtree counts.
+ */
+export async function listFolders(
+  rootId: string,
+): Promise<CommandResult<FolderTreeNode[]>> {
+  return invokeCommand("list_folders", { rootId }, z.array(FolderTreeNodeSchema));
 }

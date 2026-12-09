@@ -98,7 +98,7 @@ pub struct AssetRow {
     pub updated_at_ms: i64,
 }
 
-/// Row representation for `derivatives` table (spec §5.2).
+/// Row representation for `derivatives` table (spec §5.2, TASK-2B B).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DerivativeRow {
     pub id: String,
@@ -110,4 +110,6 @@ pub struct DerivativeRow {
     pub source_fingerprint: String,
     pub processor_version: i64,
     pub generated_at_ms: i64,
+    pub size_bytes: i64,
+    pub last_used_at_ms: i64,
 }

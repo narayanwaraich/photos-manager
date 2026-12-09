@@ -136,6 +136,12 @@ runStep(
     "--test",
     "src/lib/scanText.test.mjs",
     "src/lib/gridLayout.test.mjs",
+    "src/lib/gridWindows.test.mjs",
+    "src/lib/wantedList.test.mjs",
+    "src/lib/cacheText.test.mjs",
+    "src/lib/folderTree.test.mjs",
+    "src/lib/gridKeys.test.mjs",
+    "src/lib/frameMeter.test.mjs",
     "src/lib/thumbState.test.mjs",
     "src/lib/tauri/thumbUrl.test.mjs",
   ]

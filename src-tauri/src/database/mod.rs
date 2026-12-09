@@ -81,6 +81,57 @@ pub const AUTO_SCAN_SETTING_KEY: &str = "auto_scan";
 /// Key in `app_settings` for the startup decoder capability signature (TASK-2A R11b, D46).
 pub const DECODER_SIGNATURE_SETTING_KEY: &str = "decoder_signature";
 
+/// Key in `app_settings` for the thumbnail cache size cap in decimal bytes (TASK-2B B p).
+pub const CACHE_CAP_BYTES_SETTING_KEY: &str = "cache_cap_bytes";
+pub const DEFAULT_CACHE_CAP_BYTES: i64 = 5_000_000_000;
+pub const MIN_CACHE_CAP_BYTES: i64 = 20_000_000;
+pub const MAX_CACHE_CAP_BYTES: i64 = 1_000_000_000_000;
+
+/// Reads `cache_cap_bytes` from `app_settings`, defaulting to 5 GB (5,000,000,000 bytes).
+pub async fn get_cache_cap_bytes(conn: &mut SqliteConnection) -> Result<i64, CatalogueError> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT value_json FROM app_settings WHERE key = ?;")
+            .bind(CACHE_CAP_BYTES_SETTING_KEY)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+    match row {
+        Some((value_json,)) => {
+            let val = serde_json::from_str::<i64>(&value_json)
+                .map_err(|_| CatalogueError::InvalidEnum("cache_cap_bytes".to_string()))?;
+            if (MIN_CACHE_CAP_BYTES..=MAX_CACHE_CAP_BYTES).contains(&val) {
+                Ok(val)
+            } else {
+                Ok(DEFAULT_CACHE_CAP_BYTES)
+            }
+        }
+        None => Ok(DEFAULT_CACHE_CAP_BYTES),
+    }
+}
+
+/// Validates and persists `cache_cap_bytes` (`20_000_000..=1_000_000_000_000`) into `app_settings`.
+pub async fn set_cache_cap_bytes(
+    conn: &mut SqliteConnection,
+    cap_bytes: i64,
+    now_ms: i64,
+) -> Result<i64, CatalogueError> {
+    if !(MIN_CACHE_CAP_BYTES..=MAX_CACHE_CAP_BYTES).contains(&cap_bytes) {
+        let size_u64 = u64::try_from(cap_bytes).unwrap_or(u64::MAX);
+        return Err(CatalogueError::SizeOutOfRange { size: size_u64 });
+    }
+    let value_json = cap_bytes.to_string();
+    sqlx::query(
+        "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms;",
+    )
+    .bind(CACHE_CAP_BYTES_SETTING_KEY)
+    .bind(value_json)
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(cap_bytes)
+}
+
 /// Compares `current_signature` against the stored `decoder_signature` in `app_settings`.
 /// If `current_signature` is `None` (unknown probe outcome), does nothing and returns `Ok(false)`.
 /// If none is stored or the stored signature differs, resets `assets.status = 'error'` to
@@ -164,10 +215,36 @@ pub async fn set_auto_scan(
     Ok(())
 }
 
+/// SQLite memory-mapped I/O limit per connection (256 MiB).
+///
+/// Chosen by D53 and D54 from the benchmark in `src-tauri/src/bench/mod.rs`
+/// (variant `mmap256`; Windows laptop worst p50 across four runs for the
+/// window at offset 99,800 on 100,000 assets: 3,566 ms with SQLite defaults
+/// against 342 ms with this setting).
+///
+/// Documented caveats of memory-mapped I/O
+/// (verify before use; checked 2026-12-08 against https://www.sqlite.org/mmap.html
+/// and https://www.sqlite.org/pragma.html#pragma_mmap_size; re-fetched 2026-12-09):
+/// - An I/O error on a mapped file cannot be caught by SQLite and "results in a
+///   program crash" if the application does not catch the signal.
+/// - Requires an operating system with a unified buffer cache; where that is
+///   buggy it "can lead to corrupt databases" (the page names OpenBSD as a
+///   system where mapping is disabled by capping the upper bound to zero, and
+///   does not confirm macOS or Windows unified buffer cache behavior by itself).
+/// - On Windows a mapped file cannot be truncated, so a `VACUUM` or
+///   `auto_vacuum` size reduction silently fails there, leaving unused space
+///   at the end of the file (nothing in `src-tauri/src` or `src-tauri/migrations`
+///   uses `VACUUM` or `auto_vacuum`).
+/// - Performance does not always increase for every workload, and `PRAGMA mmap_size`
+///   cannot exceed the compile-time `SQLITE_MAX_MMAP_SIZE` or start-time
+///   `sqlite3_config(SQLITE_CONFIG_MMAP_SIZE)` hard upper bound.
+pub const SQLITE_MMAP_SIZE_BYTES: i64 = 268_435_456;
+
 /// Creates a SQLite connection pool configured according to spec §5.1:
 /// - WAL journal mode
 /// - Foreign keys enabled on every connection
 /// - Busy timeout configured (5000 ms)
+/// - Memory-mapped I/O limit configured (`PRAGMA mmap_size = 268435456`, 256 MiB)
 /// - Versioned migrations applied
 /// - Platform guard validated
 pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, CatalogueError> {
@@ -176,7 +253,8 @@ pub async fn init_pool(db_path: &Path) -> Result<SqlitePool, CatalogueError> {
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .foreign_keys(true)
-        .busy_timeout(std::time::Duration::from_millis(5000));
+        .busy_timeout(std::time::Duration::from_millis(5000))
+        .pragma("mmap_size", SQLITE_MMAP_SIZE_BYTES.to_string());
 
     let pool = SqlitePoolOptions::new()
         .max_connections(5)
@@ -1588,7 +1666,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 6, "6 migrations must be successfully applied");
+        assert_eq!(count_row.0, 8, "8 migrations must be successfully applied");
 
         // 2. Verify jobs table exists
         let table_row: Option<(String,)> = sqlx::query_as(
@@ -1804,7 +1882,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 6, "Migration 6 must be applied");
+        assert_eq!(count_row.0, 8, "Migration 8 must be applied");
 
         let table_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'derivatives';",
@@ -1824,6 +1902,70 @@ mod tests {
 
         // Verify unique constraint on (asset_id, kind) provides leftmost index on asset_id
         assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn cache_migration_applies_and_guard_test_passes() {
+        let temp_dir = tempdir().expect("tempdir");
+        let db_path = temp_dir.path().join("cache_migration.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+        let mut conn = pool.acquire().await.expect("acquire");
+
+        let count_row: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1;")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("count migrations");
+        assert_eq!(count_row.0, 8, "Migration 8 must be applied");
+
+        let idx_exists: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_derivatives_last_used';",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("check idx_derivatives_last_used");
+        assert_eq!(idx_exists.0, 1);
+
+        let col_rows: Vec<(String,)> =
+            sqlx::query_as("SELECT name FROM pragma_table_info('derivatives');")
+                .fetch_all(&mut *conn)
+                .await
+                .expect("pragma_table_info");
+        let cols: Vec<&str> = col_rows.iter().map(|(n,)| n.as_str()).collect();
+        assert!(cols.contains(&"size_bytes"));
+        assert!(cols.contains(&"last_used_at_ms"));
+
+        assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn init_pool_sets_mmap_size_on_every_pool_connection() {
+        assert_eq!(SQLITE_MMAP_SIZE_BYTES, 268_435_456);
+
+        let temp_dir = tempdir().expect("Failed to create temp directory");
+        let db_path = temp_dir.path().join("mmap_size_test.db");
+        let pool = init_pool(&db_path).await.expect("Failed to init pool");
+
+        // Acquire all 5 connections allowed by the pool simultaneously and keep
+        // them alive until every connection has been checked.
+        let mut conns = Vec::with_capacity(5);
+        for _ in 0..5 {
+            conns.push(pool.acquire().await.expect("Failed to acquire connection"));
+        }
+        assert_eq!(conns.len(), 5);
+
+        for conn in &mut conns {
+            let (mmap_size,): (i64,) = sqlx::query_as("PRAGMA mmap_size;")
+                .fetch_one(&mut **conn)
+                .await
+                .expect("Failed to fetch PRAGMA mmap_size");
+            assert_eq!(mmap_size, SQLITE_MMAP_SIZE_BYTES);
+        }
+
+        // Return all connections and close the pool before `temp_dir` drops so
+        // mapped database handles are released on Windows.
+        drop(conns);
+        pool.close().await;
     }
 
     async fn assert_cascading_foreign_keys_have_leftmost_index(pool: &SqlitePool) {

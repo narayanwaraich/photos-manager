@@ -157,9 +157,18 @@ export const RemoveRootPreviewSchema = z.object({
 
 export type RemoveRootPreview = z.infer<typeof RemoveRootPreviewSchema>;
 
+export const AssetFilterSchema = z.object({
+  rootId: z.string().optional(),
+  folderId: z.string().optional(),
+});
+
+export type AssetFilter = z.infer<typeof AssetFilterSchema>;
+
 export const ListAssetsRequestSchema = z.object({
   rootId: z.string().optional(),
+  folderId: z.string().optional(),
   cursor: z.string().optional(),
+  offset: z.number().int().nonnegative().optional(),
   limit: z.number().int().positive().optional(),
 });
 
@@ -197,3 +206,32 @@ export const AssetDetailSchema = z.object({
 });
 
 export type AssetDetail = z.infer<typeof AssetDetailSchema>;
+
+export const ThumbnailStatsSchema = z.object({
+  requested: z.number().int().nonnegative(),
+  started: z.number().int().nonnegative(),
+  completed: z.number().int().nonnegative(),
+  dropped: z.number().int().nonnegative(),
+  failed: z.number().int().nonnegative(),
+  queuedNow: z.number().int().nonnegative(),
+  queuedMax: z.number().int().nonnegative(),
+});
+
+export type ThumbnailStats = z.infer<typeof ThumbnailStatsSchema>;
+
+export const CacheInfoSchema = z.object({
+  usedBytes: z.number().int().nonnegative(),
+  capBytes: z.number().int().positive(),
+});
+
+export type CacheInfo = z.infer<typeof CacheInfoSchema>;
+
+export const FolderTreeNodeSchema = z.object({
+  folderId: z.string(),
+  parentId: z.string().nullable(),
+  name: z.string(),
+  assetCount: z.number().int().nonnegative(),
+  subtreeCount: z.number().int().nonnegative(),
+});
+
+export type FolderTreeNode = z.infer<typeof FolderTreeNodeSchema>;

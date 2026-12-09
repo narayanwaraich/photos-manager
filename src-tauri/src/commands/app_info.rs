@@ -71,8 +71,8 @@ mod tests {
         #[cfg(not(windows))]
         assert_eq!(info.platform_encoding, "unix-bytes");
         assert_eq!(
-            info.migrations_applied, 6,
-            "All 6 migrations must be applied"
+            info.migrations_applied, 8,
+            "All 8 migrations must be applied"
         );
     }
 
