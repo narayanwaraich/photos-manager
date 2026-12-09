@@ -1,17 +1,18 @@
-# Next steps (sync-37, written 2026-12-08: amendment 36 reviewed, B and C accepted, laptop variants pending)
+# Next steps (sync-38, written 2026-12-09: the laptop's variants decided, amendment 37 written)
 
-**This file is `NEXT_STEPS-37.md`. The identical live copy is `NEXT_STEPS.md`. Older ones: `NEXT_STEPS-29.md` to `-36.md`, and `git log --oneline -- docs/NEXT_STEPS.md`.**
+**This file is `NEXT_STEPS-38.md`. The identical live copy is `NEXT_STEPS.md`. Older ones: `NEXT_STEPS-29.md` to `-37.md`, and `git log --oneline -- docs/NEXT_STEPS.md`.**
 
-**Where we are, in five lines.**
-1. The agent finished amendment 36 (the SQLite experiment, the libvips comment, the RAW test names). Parts B and C are accepted. Part A did what it should: it measured, and it changed nothing in the app.
-2. All your manual checks passed on both machines (queue, cache cap, tree, arrow keys, RAW). The "Changes detected" text did not come back. The laptop thumbnail speed agrees with the Mac, so the 4-worker decision stands.
-3. **One thing is still open: your laptop needs 1.1 to 1.2 seconds to count 100,000 photos and 1.5 to 1.7 seconds to jump to the middle.** Your own Task Manager screenshot shows the laptop was quiet (disk 1 percent) and that the program used one core at full speed. So it is not a busy machine; it is the work itself, and on Windows reading pages from SQLite's file seems to be expensive. The Mac's runs say that giving SQLite a bigger page cache (or a memory map) makes the Mac's slowest shape 6 times faster. **I do not know if it helps the laptop. Only the laptop can tell us.**
-4. **The rule that decides is written (D53), before the numbers exist:** a setting is adopted if the laptop gets under 0.6 s on every shape in every run, the Mac does not get more than 10 percent slower, and the extra memory is under 300 MB. If none passes, we stop and you and I choose a bigger change.
-5. **You do three things, in this order: Part A (Mac, 10 minutes), Part B (laptop, about 1 to 1.5 hours, mostly waiting), Part C (bring the results to a new session). Do not restart the agent. Do not repeat any manual check.**
+**Where we are, in six lines.**
+1. Your laptop runs are in and they were clean (plugged in, Best performance, nothing else running, `REQUIRE_HEIC=1 pnpm verify` green: 291 passed, 11 ignored). **You do not repeat any of them.**
+2. The rule I wrote before the numbers (D53) says: with SQLite's own settings the laptop needs **3.5 seconds** for the window near the end of 100,000 photos (the limit is 0.6 s); three settings bring every measured shape under **0.43 seconds**. By the rule's order, the winner is a **memory map of 256 MB** (`mmap_size`). That is decision **D54**.
+3. A correction of mine: last time I said the laptop was "40 times" slower per row. That compared two different versions of the benchmark. The right figure is about 7 times. The benchmark now measures like a freshly started app (an empty cache); before, it measured with a cache that had just been filled. Lesson 25 explains it.
+4. **What this does not prove:** that your 2 seconds of grey on the laptop will shrink (it may be thumbnails, not the list). **Your own check after the agent finishes answers that** (Part C).
+5. **You can veto D54.** If you would rather have the other setting (a 256 MB page cache: about 25 percent faster in the laptop numbers, but its memory can grow with each of the app's five database connections, and it was not measured that way), write me `cache256` **before Part B**. If you say nothing, the agent does the memory map. The reasons are in `reports/REVIEW-2B-38.md`, section G3.
+6. **You do four things, in this order: Part A (Mac, 10 minutes), Part B (the agent, about 1 hour, mostly waiting), Part C (both machines, about 30 minutes each), Part D (bring the results).** Nothing else is open. Do not repeat the manual checks 1 to 6 of last week.
 
-## Part A: commit sync-37 (Mac, about 10 minutes)
+## Part A: commit sync-38 and merge it into the branch (Mac, about 10 minutes)
 
-Save `sync-37.zip` to `~/Downloads/`. It has 8 files: `docs/STATUS.md`, `docs/STATUS-37.md`, `docs/NEXT_STEPS.md`, `docs/NEXT_STEPS-37.md`, `docs/AGENT_PROFILE.md`, `docs/AGENT_PROFILE-37.md`, `docs/LEARNING-lesson24-37.md`, `reports/REVIEW-2B-37.md`.
+Save `sync-38.zip` to `~/Downloads/`. It has 7 files: `docs/STATUS.md`, `docs/STATUS-38.md`, `docs/NEXT_STEPS.md`, `docs/NEXT_STEPS-38.md`, `docs/LEARNING-lesson25-38.md`, `reports/REVIEW-2B-38.md`, `tasks/TASK-2B-amendment-37.md`. (There is no `AGENT_PROFILE` this time: nothing about the agent changed. The amendment is number 37 and the sync is 38 on purpose: the amendment's number is the one `REVIEW-2B-37` already promised.)
 
 **A1.**
 
@@ -21,54 +22,82 @@ git status --short
 git checkout main
 git pull
 git log --oneline -3
-unzip -o ~/Downloads/sync-37.zip -d ~/Desktop/sync-37-unpacked
-cp ~/Desktop/sync-37-unpacked/docs/STATUS.md docs/STATUS.md
-cp ~/Desktop/sync-37-unpacked/docs/STATUS-37.md docs/STATUS-37.md
-cp ~/Desktop/sync-37-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
-cp ~/Desktop/sync-37-unpacked/docs/NEXT_STEPS-37.md docs/NEXT_STEPS-37.md
-cp ~/Desktop/sync-37-unpacked/docs/AGENT_PROFILE.md docs/AGENT_PROFILE.md
-cp ~/Desktop/sync-37-unpacked/docs/AGENT_PROFILE-37.md docs/AGENT_PROFILE-37.md
-cp ~/Desktop/sync-37-unpacked/docs/LEARNING-lesson24-37.md docs/LEARNING-lesson24-37.md
-cp ~/Desktop/sync-37-unpacked/reports/REVIEW-2B-37.md reports/REVIEW-2B-37.md
+unzip -o ~/Downloads/sync-38.zip -d ~/Desktop/sync-38-unpacked
+cp ~/Desktop/sync-38-unpacked/docs/STATUS.md docs/STATUS.md
+cp ~/Desktop/sync-38-unpacked/docs/STATUS-38.md docs/STATUS-38.md
+cp ~/Desktop/sync-38-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
+cp ~/Desktop/sync-38-unpacked/docs/NEXT_STEPS-38.md docs/NEXT_STEPS-38.md
+cp ~/Desktop/sync-38-unpacked/docs/LEARNING-lesson25-38.md docs/LEARNING-lesson25-38.md
+cp ~/Desktop/sync-38-unpacked/reports/REVIEW-2B-38.md reports/REVIEW-2B-38.md
+cp ~/Desktop/sync-38-unpacked/tasks/TASK-2B-amendment-37.md tasks/TASK-2B-amendment-37.md
 git status --short
 ```
 
-Expected: the first `git status --short` prints nothing; `git log` starts with `docs: sync-36` (if it shows something else, send me the three lines); the last `git status --short` prints exactly these 8 lines (order may differ):
+Expected: the first `git status --short` prints nothing; `git log` starts with `docs: sync-37, review of 2B amendment 36 ...` (`4772e9c`); the last `git status --short` prints exactly these 7 lines (order may differ):
 
 ```
- M docs/AGENT_PROFILE.md
  M docs/NEXT_STEPS.md
  M docs/STATUS.md
-?? docs/AGENT_PROFILE-37.md
-?? docs/LEARNING-lesson24-37.md
-?? docs/NEXT_STEPS-37.md
-?? docs/STATUS-37.md
-?? reports/REVIEW-2B-37.md
+?? docs/LEARNING-lesson25-38.md
+?? docs/NEXT_STEPS-38.md
+?? docs/STATUS-38.md
+?? reports/REVIEW-2B-38.md
+?? tasks/TASK-2B-amendment-37.md
 ```
 
-If the unzip folder is laid out differently, run `find ~/Desktop/sync-37-unpacked -type f` and send me the output. Then:
+If the unzip folder is laid out differently, run `find ~/Desktop/sync-38-unpacked -type f` and send me the output. Then:
 
 **A2.**
 
 ```bash
-git add docs/STATUS.md docs/STATUS-37.md docs/NEXT_STEPS.md docs/NEXT_STEPS-37.md docs/AGENT_PROFILE.md docs/AGENT_PROFILE-37.md docs/LEARNING-lesson24-37.md reports/REVIEW-2B-37.md
-git commit -m "docs: sync-37, review of 2B amendment 36 (B and C accepted, laptop variants pending), D53, lesson 24 [skip ci]"
+git add docs/STATUS.md docs/STATUS-38.md docs/NEXT_STEPS.md docs/NEXT_STEPS-38.md docs/LEARNING-lesson25-38.md reports/REVIEW-2B-38.md tasks/TASK-2B-amendment-37.md
+git commit -m "docs: sync-38, decision on the laptop SQLite variants (D53 applied, D54 mmap256), amendment 37, lesson 25 [skip ci]"
 git push origin main
 git checkout task/2B
+git pull
+git merge main -m "merge main (sync-37 and sync-38 docs) into task/2B [skip ci]"
+git push origin task/2B
+git log --oneline -4
 git status --short
-git log --oneline -1
+ls tasks/TASK-2B-amendment-37.md reports/REVIEW-2B-38.md
 ```
 
-Expected: the push succeeds; `git status --short` prints nothing; the last line is `64809cf docs(2B): record report commit hash 5790cae in header [skip ci]`. **Do not merge `main` into `task/2B` now:** the laptop must test exactly `64809cf`, and docs reach the branch later.
+Expected: the push to `main` succeeds; `git pull` on the branch prints `Already up to date.` (or brings in `64809cf` if the Mac did not have it yet); the merge prints `Merge made by the 'ort' strategy.` and lists about 13 files, **all under `docs/`, `reports/` or `tasks/` (no source file; if you see a `src` or `src-tauri` path in the list, stop and send me the output)**; the top line of `git log --oneline -4` is the merge commit; the three below it are `docs: sync-38`, `docs: sync-37` and `docs(2B): record report commit hash 5790cae in header [skip ci]` (`64809cf`), in some order; `git status --short` prints nothing; the last command prints the two file names. If the merge stops with a conflict, do not fix it: send me the output.
 
-## Part B: the laptop (Command Prompt, about 1 to 1.5 hours, mostly waiting)
+## Part B: the agent (Mac, about 1 hour, mostly waiting)
 
-**Make the laptop fair first (this is the only preparation).**
-1. Plug it in. Open Settings, System, Power & battery, and set **Power mode** to **Best performance**. Under Screen and sleep, set sleep **when plugged in** to **Never** for today.
-2. Close the browser, the app, Spotify and everything that is not Command Prompt. Open Task Manager and wait until **Disk shows under 10 percent and Memory under 70 percent** for a minute, then close Task Manager.
-3. **Do not use the laptop while Part B runs.** (A mouse move is fine; a video, a download or a build is not.)
+1. **Optional veto, before anything else:** if you want `cache256` instead of the memory map, stop here and tell me in this session's chat; I send one replacement file. If you want the memory map (or have no preference), go on.
+2. Open Antigravity on `~/Desktop/Projects/photos-manager` and start a **new conversation**. Check the branch: `git branch --show-current` must print `task/2B`.
+3. Model **Gemini 4 Hydrogen**, effort **High**.
+4. Paste exactly this:
 
-**B1. Get exactly the final code** (nothing is built yet):
+```
+Read AGENTS.md, tasks/TASK-2B-amendment-37.md, reports/REVIEW-2B-38.md (sections G1 to G3 and decision D54) and reports/REPORT-2B.md.
+Continue TASK-2B on the existing branch task/2B (do not create a branch). Do commit E1 and then commit E2 of tasks/TASK-2B-amendment-37.md, in that order, and start E2 only after CI is green on both OSes for E1. The amendment wins where it disagrees with the earlier task texts. Change no file other than the ones the amendment names. Do not start any other task.
+Effort setting (set by the owner in the picker): high.
+When finished, append the section "Amendment 37" to reports/REPORT-2B.md as the amendment says (do not rewrite the rest of the report), and stop.
+```
+
+5. **Questions box rule:** if Antigravity asks you something you do not fully understand, copy it into a chat with me before you answer.
+6. The amendment is small (about 60 lines of code in one file); the waiting is mostly CI (two runs, about 15 to 20 minutes each). Watch progress with `gh run list --branch task/2B --limit 6`. When the agent says it is done, run on the Mac:
+
+```bash
+cd ~/Desktop/Projects/photos-manager
+git fetch
+git checkout task/2B
+git pull
+pnpm install
+pnpm verify
+git status --short
+git log --oneline -6
+gh run list --branch task/2B --limit 6 --json databaseId,conclusion,displayTitle,headSha
+```
+
+Expected: `pnpm verify` ends with `ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!`; the Rust test count is the Mac's earlier 294 plus one new test, so about **295 passed, 11 ignored** (a different number is not a failure; tell me what you see); `git status --short` prints nothing; the newest `gh run list` entries are `success`. **Keep the last 30 lines of the `pnpm verify` output, the `git log` lines and the `gh run list` output.**
+
+## Part C: both machines, after the agent (about 30 minutes each)
+
+**C1. The laptop's gate on the final code** (Command Prompt; the first build takes several minutes):
 
 ```
 cd C:\Users\apsar\Projects\photos-manager
@@ -76,89 +105,51 @@ git status --short
 git fetch
 git checkout task/2B
 git pull
-git log --oneline -2
-```
-
-Expected: `git status --short` prints nothing (if it lists files, send me the list and stop); the top of `git log` is `64809cf docs(2B): record report commit hash 5790cae in header [skip ci]`, then `5790cae`. **If the top line is different, send me the two lines and stop.**
-
-**B2. The full gate on the final code** (the first run builds for several minutes; about 15 to 25 minutes in all):
-
-```
+git log --oneline -3
 set VIPS_DIR=C:\vips
 set VIPS_LIB_DIR=C:\vips\lib
 set EXIFTOOL_DIR=C:\tools\exiftool
 set PATH=C:\vips\bin;C:\tools\exiftool;%PATH%
 set REQUIRE_HEIC=1
 pnpm install
-pnpm verify > windows\verify-2B-final.txt 2>&1
-powershell -c "Get-Content windows\verify-2B-final.txt -Tail 40"
+pnpm verify > windows\verify-2B-38.txt 2>&1
+powershell -c "Get-Content windows\verify-2B-38.txt -Tail 40"
 git status --short
 ```
 
-Expected: no red at the end; near the end the Rust line `test result: ok. ... passed; 0 failed; 11 ignored` (the Mac prints 294 passed; the laptop may differ by a few, as before), then the frontend count (50), then `AGENTS.md` 7439 characters; `git status --short` prints nothing. **Keep the 40 lines.**
+Expected: the first `git status --short` prints nothing; the top of `git log` is the agent's report commit; the last lines of the tail say `ALL VERIFICATION CHECKS PASSED SUCCESSFULLY!`; the Rust count is the laptop's earlier 291 plus one new test, about **292 passed, 11 ignored**; frontend 50; `AGENTS.md` 7439; the last `git status --short` prints nothing. **Keep the 40 lines.**
 
-**B3. The five variants, one after the other.** Each variant has two commands (the list benchmark about 3 to 4 minutes, the folder benchmark a few more). The first one also builds the release program (a few minutes). **Copy and paste one block at a time and wait for the prompt to come back before the next block.** The four `set` lines from B2 are still active in the same window; **if you closed the window, run them again first.** The order is on purpose: the variants I expect to help come first.
+**C2. The 100,000-photo check, on the Mac and on the laptop** (the same protocol as your M3 of 2026-12-06, so the numbers can be compared). Start `pnpm tauri dev` (laptop: in the same Command Prompt, the four `set` lines still active; if you closed the window, run the four `set` lines again first). Note: this is a **debug** build, so its absolute speed is not the benchmark's (I did not check how SQLite is compiled in it); compare only with your earlier numbers: **laptop about 2 seconds of grey, Mac none noted** (2026-12-06).
 
-```
-set PM_BENCH_SQLITE=mmap256
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_list_pages -- --ignored --nocapture > windows\bench-list-mmap256.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- --ignored --nocapture > windows\bench-folder-mmap256.txt 2>&1
-```
+1. Choose the `cat-100k` folder. Read the total (it should be 100,000).
+2. Drag the scrollbar thumb to the **middle**, then to the **end**, then back to the top; do the whole round **three times**. Each time, guess the seconds the squares stay grey before pictures show. Note any square that stays grey for more than 10 seconds.
+3. Tick **Frame meter** and read it after the three rounds (average fps, worst frame in ms, frames over 20 ms).
+4. Leave the thumb in the middle and **do nothing for two minutes**. Then write the memory of the four lines (Mac: Activity Monitor, column **Memory**: `photos-manager`, `Graphics and Media`, `Networking`, `http://localhost:1420`; laptop: Task Manager, Processes, the Memory column of the app's group) and name the column you read.
+5. Close the app (Cmd+Q on the Mac; close the window on the laptop).
 
-```
-set PM_BENCH_SQLITE=cache64
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_list_pages -- --ignored --nocapture > windows\bench-list-cache64.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- --ignored --nocapture > windows\bench-folder-cache64.txt 2>&1
-```
+**Answer sheet** (copy it into a text file and fill it in, one for each machine):
 
 ```
-set PM_BENCH_SQLITE=cache256
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_list_pages -- --ignored --nocapture > windows\bench-list-cache256.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- --ignored --nocapture > windows\bench-folder-cache256.txt 2>&1
-```
-
-```
-set PM_BENCH_SQLITE=default
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_list_pages -- --ignored --nocapture > windows\bench-list-default.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- --ignored --nocapture > windows\bench-folder-default.txt 2>&1
-```
-
-```
-set PM_BENCH_SQLITE=nojoin
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_list_pages -- --ignored --nocapture > windows\bench-list-nojoin.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_folder_pages -- --ignored --nocapture > windows\bench-folder-nojoin.txt 2>&1
-```
-
-Time: the `default` variant is the slowest (about 10 minutes for the two benchmarks if the laptop behaves as in your earlier runs); the variants that help should be faster. In all, about 35 to 45 minutes if the settings help, up to about 70 if they do not. Nothing prints on the screen while a command runs (the output goes to the files): that is normal.
-
-**B4. Collect the results** (copy and paste the three commands together):
-
-```
-set PM_BENCH_SQLITE=
-findstr /C:"BENCH sqlite_variant" /C:"BENCH list_pages" /C:"BENCH folder_pages" /C:"BENCH memory" windows\bench-list-mmap256.txt windows\bench-list-cache64.txt windows\bench-list-cache256.txt windows\bench-list-default.txt windows\bench-list-nojoin.txt windows\bench-folder-mmap256.txt windows\bench-folder-cache64.txt windows\bench-folder-cache256.txt windows\bench-folder-default.txt windows\bench-folder-nojoin.txt > windows\variants-summary.txt
-findstr /C:"1 passed" windows\bench-list-mmap256.txt windows\bench-list-cache64.txt windows\bench-list-cache256.txt windows\bench-list-default.txt windows\bench-list-nojoin.txt windows\bench-folder-mmap256.txt windows\bench-folder-cache64.txt windows\bench-folder-cache256.txt windows\bench-folder-default.txt windows\bench-folder-nojoin.txt
-```
-
-Expected: the second command prints **ten lines**, one per file, each saying `test result: ok. 1 passed; 0 failed ...`. **If a file is missing from that list, or says `failed`, send me the last 30 lines of that file** (`powershell -c "Get-Content windows\bench-list-cache64.txt -Tail 30"`, with the right file name). `windows\variants-summary.txt` is the file I need most. The `BENCH memory` line on Windows asks PowerShell for the program's memory (`WorkingSet64`); the agent wrote that from the Windows documentation and **nobody has run it on Windows**: if `variants-summary.txt` has no `BENCH memory` lines, that is a finding, not your mistake; tell me and open Task Manager's Details tab during one variant next time. (Note: this figure counts memory-mapped file pages, which Task Manager's Memory column does not, so the two numbers will differ.)
-
-**Answer sheet** (copy it into a text file and fill it in):
-
-```
-Power: plugged in (yes/no); power mode:
-Anything running in the background that I could not close (antivirus scan, Windows Update, indexer):
-B2 verify: result line, frontend count, AGENTS.md count:
-B3: did all ten commands finish without an error message on the screen (yes/no):
+Machine (Mac or laptop):
+Laptop only: plugged in (yes/no); power mode:
+C1 (laptop) verify: Rust result line, frontend count, AGENTS.md count, status clean (yes/no):
+C2 total shown for cat-100k:
+C2 seconds grey, middle, rounds 1 / 2 / 3:
+C2 seconds grey, end, rounds 1 / 2 / 3:
+C2 any square grey for more than 10 seconds (yes/no):
+C2 frame meter after three rounds (average fps / worst frame ms / frames over 20 ms):
+C2 memory after two minutes idle (four lines or the group, column name):
 Anything odd:
 ```
 
-## Part C: bring it to me (a new session)
+**If something is clearly broken** (the app crashes, the total is wrong, pictures never appear, the app freezes): do not repeat anything, bring it to me as it is. If the laptop's grey time is **not** shorter than 2 seconds, that is also a result, not a failure of yours: it will tell us the grey was the thumbnails, not the list.
 
-Open a new session in this Project titled **"TASK-2B decision (variants)"** and bring: `windows\variants-summary.txt`, the 40 lines of `windows\verify-2B-final.txt`, the two `git log` lines from B1, the answer sheet, and (if easy) `windows\bench-2B-lists-quiet.txt` and `windows\bench-2B-folders.txt` from last time (I read their numbers from your terminal log, not from the files). **If anything in B1 to B4 is red or odd, bring it too, even if the rest is fine.**
+## Part D: bring it to me (a new session)
 
-**What happens after that (you do nothing until then):** I apply D53 to your numbers and tell you in one page which setting is adopted, or that none is and what we choose next. If one is adopted I write a very small amendment 37 (one setting in `init_pool`, a test that the setting is really on, one test-breaking experiment, nothing else), and you restart the agent with a pasted prompt that I give you then. After the agent: both machines run `pnpm verify`, CI must be green, you squash-merge, tag `accepted/2B`, and I write the sync that closes the task. **Do not restart the agent before then: it would change the files under you.**
+Open a new session in this Project titled **"TASK-2B final check (amendment 37)"** and bring: the Mac's Part B step 6 output (the `pnpm verify` tail, `git log`, `gh run list`), the laptop's 40 lines from C1, the two answer sheets, and any question Antigravity asked you with your answer. I will read the agent's diff (it is small), compare your numbers with the earlier ones, and give you the merge commands (one squash merge, the tag `accepted/2B`, the sync that closes the task). **Do not merge before that session.**
 
 **Reminder:** the read-only token behind `DEPS_TOKEN` expires on **2027-02-07**. Renew it in January 2027, or every CI run goes red on purpose.
 
-## Concept of the day (lesson 24): kill a guess with a measurement
+## Concept of the day (lesson 25): a measurement is only as good as the thing it measures
 
-Read `docs/LEARNING-lesson24-37.md` after Part A (about 7 minutes, nothing to run). It shows how three explanations of the laptop's slowness were checked against evidence (two died, one stays a guess), what "6.2 percent CPU" in Task Manager really means, why one query costs 11 microseconds a row on the laptop and 0.28 on the Mac, and the Rust code that lets a benchmark try SQLite settings without changing the app.
+Read `docs/LEARNING-lesson25-38.md` after Part A (about 8 minutes, nothing to run, one optional experiment). It corrects lesson 24 (the factor of 40), shows the five lines of the benchmark's code that changed what "default" means, and explains the three ways to give SQLite more room (a bigger page cache per connection, a memory map shared through the operating system, or nothing) and why a test that opens five connections at once is the right test.
