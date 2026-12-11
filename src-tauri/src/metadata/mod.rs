@@ -1,4 +1,13 @@
+pub mod normalize;
+
+pub use normalize::{
+    cap_dump, current_utc_year, fallback_failed_metadata, normalize_exiftool_item,
+    split_dump_parts, MetadataExtractionStatus, NormalizedAssetMetadata,
+    EXIFTOOL_UNKNOWN_FILE_TYPE, MAX_DUMP_BYTES, METADATA_VERSION,
+};
+
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -9,10 +18,16 @@ use tokio::process::Command;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_OUTPUT_BYTES: usize = 512 * 1024; // 512 KiB JSON stdout cap
+const MAX_BATCH_OUTPUT_BYTES: usize = 16 * 1024 * 1024; // 16 MiB batch JSON stdout cap (TASK-3A A2)
 const MAX_STDERR_BYTES: usize = 64 * 1024; // 64 KiB stderr buffer cap
 pub const RAW_PREVIEW_TAGS: [&str; 3] = ["JpgFromRaw", "PreviewImage", "OtherImage"];
 pub const MAX_RAW_PREVIEW_BYTES: usize = 64 * 1024 * 1024; // 64 MiB preview cap
 pub const MIN_RAW_PREVIEW_BYTES: usize = 4096;
+
+/// Metadata batch size chosen from `bench_exiftool_batch_sizes` on macOS:
+/// smallest size in `[1, 10, 25, 50, 100]` reaching >= 90% of best throughput
+/// (100 reached 586.40/s; 50 reached 474.70/s = 81.0% < 90%).
+pub const METADATA_BATCH_SIZE: usize = 100;
 
 /// Process-wide concurrency limit for spawned ExifTool processes (TASK-1G decision h).
 /// `tokio::sync::Semaphore::acquire()` is cancel-safe: dropping a waiting future consumes no permit.
@@ -140,6 +155,168 @@ impl RawPreviewExtractor for SystemRawPreviewExtractor {
             adapter.extract_raw_preview(file_path, timeout).await
         })
     }
+}
+
+/// Builds the fixed ExifTool argument vector for batch metadata extraction with `-G1` grouped keys.
+pub fn exiftool_batch_args_for_os(is_windows: bool) -> Vec<&'static str> {
+    let mut args = vec![
+        "-j",
+        "-n",
+        "-m",
+        "-G1",
+        "-charset",
+        "utf8",
+        "-charset",
+        "filename=utf8",
+    ];
+    if is_windows {
+        args.push("-api");
+        args.push("WindowsLongPath=1");
+    }
+    args.push("-@");
+    args.push("-");
+    args
+}
+
+/// Builds the fixed ExifTool batch argument vector for the current OS.
+pub fn exiftool_batch_args() -> Vec<&'static str> {
+    exiftool_batch_args_for_os(cfg!(windows))
+}
+
+/// Pure batch timeout function: base 5 s plus 250 ms per file, always at least `DEFAULT_TIMEOUT`.
+pub fn batch_timeout(n: usize) -> Duration {
+    DEFAULT_TIMEOUT + Duration::from_millis(250 * (n as u64))
+}
+
+/// Pure batch output cap: per-file cap (`512 KiB`) * `n.max(1)`, clamped at `16 MiB`.
+pub fn batch_output_cap(n: usize) -> usize {
+    MAX_OUTPUT_BYTES
+        .saturating_mul(n.max(1))
+        .min(MAX_BATCH_OUTPUT_BYTES)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum BatchError {
+    #[error("ExifTool executable is unavailable")]
+    ExecutableNotFound,
+    #[error("ExifTool batch timed out")]
+    Timeout,
+    #[error("ExifTool batch output exceeded cap")]
+    OutputTooLarge,
+    #[error("ExifTool batch process failed")]
+    Crashed,
+    #[error("ExifTool batch returned invalid output")]
+    InvalidOutput,
+}
+
+impl BatchError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::ExecutableNotFound => "exiftool_unavailable",
+            Self::Timeout => "timeout",
+            Self::OutputTooLarge => "output_too_large",
+            Self::Crashed => "exiftool_crashed",
+            Self::InvalidOutput => "invalid_output",
+        }
+    }
+}
+
+pub type BatchExtractFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<Vec<Map<String, Value>>, BatchError>> + Send + 'a>>;
+
+/// Abstract seam for batch ExifTool JSON extraction (`-j -n -m -G1`), enabling deterministic
+/// bisection and permit-budget tests (TASK-3A A2).
+pub trait BatchExtractor: Send + Sync {
+    fn extract_batch<'a>(
+        &'a self,
+        paths: &'a [PathBuf],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> BatchExtractFuture<'a>;
+}
+
+/// Production `BatchExtractor` resolving ExifTool via `ExifToolAdapter::new()`.
+pub struct SystemBatchExtractor;
+
+impl BatchExtractor for SystemBatchExtractor {
+    fn extract_batch<'a>(
+        &'a self,
+        paths: &'a [PathBuf],
+        timeout: Duration,
+        max_output_bytes: usize,
+    ) -> BatchExtractFuture<'a> {
+        Box::pin(async move {
+            let adapter = match ExifToolAdapter::new() {
+                Ok(a) => a,
+                Err(MetadataError::ExecutableNotFound) => {
+                    return Err(BatchError::ExecutableNotFound)
+                }
+                Err(_) => return Err(BatchError::Crashed),
+            };
+            adapter
+                .extract_metadata_batch(paths, Some(timeout), Some(max_output_bytes))
+                .await
+        })
+    }
+}
+
+/// Runs `extractor` on `paths`, splitting any failed or item-count-mismatched batch in two
+/// recursively down to single files (TASK-3A A2). Environmental `ExecutableNotFound` aborts
+/// immediately without splitting or marking individual files failed.
+pub async fn extract_batch_with_bisection(
+    extractor: &dyn BatchExtractor,
+    paths: &[PathBuf],
+) -> Result<Vec<Result<Map<String, Value>, &'static str>>, BatchError> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // Iterative stack avoids async-recursion boxing overhead while preserving left-to-right order.
+    let mut results: Vec<Option<Result<Map<String, Value>, &'static str>>> =
+        vec![None; paths.len()];
+    let mut stack: Vec<(usize, usize)> = vec![(0, paths.len())];
+
+    while let Some((start, end)) = stack.pop() {
+        let slice = &paths[start..end];
+        let timeout = batch_timeout(slice.len());
+        let cap = batch_output_cap(slice.len());
+
+        match extractor.extract_batch(slice, timeout, cap).await {
+            Ok(items) if items.len() == slice.len() => {
+                // Match strictly by position (TASK-3A A2).
+                for (offset, item) in items.into_iter().enumerate() {
+                    results[start + offset] = Some(Ok(item));
+                }
+            }
+            Err(BatchError::ExecutableNotFound) => {
+                return Err(BatchError::ExecutableNotFound);
+            }
+            Ok(_) => {
+                // Item count mismatch: treat batch as failed and split; single file gets invalid_output.
+                if slice.len() == 1 {
+                    results[start] = Some(Err("invalid_output"));
+                } else {
+                    let mid = start + slice.len() / 2;
+                    stack.push((mid, end));
+                    stack.push((start, mid));
+                }
+            }
+            Err(err) => {
+                if slice.len() == 1 {
+                    results[start] = Some(Err(err.error_code()));
+                } else {
+                    let mid = start + slice.len() / 2;
+                    stack.push((mid, end));
+                    stack.push((start, mid));
+                }
+            }
+        }
+    }
+
+    Ok(results
+        .into_iter()
+        .map(|opt| opt.unwrap_or(Err("invalid_output")))
+        .collect())
 }
 
 /// Builds the fixed ExifTool argument vector for the current OS.
@@ -283,6 +460,45 @@ impl ExifToolAdapter {
         self.parse_json_output(&stdout_bytes)
     }
 
+    /// Extracts grouped (`-G1`) JSON metadata for a batch of files using ExifTool WITHOUT A SHELL.
+    pub async fn extract_metadata_batch(
+        &self,
+        file_paths: &[PathBuf],
+        timeout_duration: Option<Duration>,
+        max_output_bytes: Option<usize>,
+    ) -> Result<Vec<Map<String, Value>>, BatchError> {
+        if file_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let path_refs: Vec<&Path> = file_paths.iter().map(PathBuf::as_path).collect();
+        let timeout = timeout_duration.unwrap_or_else(|| batch_timeout(file_paths.len()));
+        let cap = max_output_bytes.unwrap_or_else(|| batch_output_cap(file_paths.len()));
+
+        let (status, stdout_bytes, _stderr_bytes) = match self
+            .run_exiftool_command_paths(&exiftool_batch_args(), &path_refs, timeout, cap)
+            .await
+        {
+            Ok(res) => res,
+            Err(MetadataError::ExecutableNotFound) => return Err(BatchError::ExecutableNotFound),
+            Err(MetadataError::Io(std::io::ErrorKind::NotFound)) => {
+                return Err(BatchError::ExecutableNotFound)
+            }
+            Err(MetadataError::Timeout(_)) => return Err(BatchError::Timeout),
+            Err(MetadataError::OutputSizeExceeded(_)) => return Err(BatchError::OutputTooLarge),
+            Err(MetadataError::NonAbsolutePath) => return Err(BatchError::InvalidOutput),
+            Err(_) => return Err(BatchError::Crashed),
+        };
+
+        if !status.success() && stdout_bytes.is_empty() {
+            return Err(BatchError::Crashed);
+        }
+
+        let json_str = std::str::from_utf8(&stdout_bytes).map_err(|_| BatchError::InvalidOutput)?;
+        let items: Vec<Map<String, Value>> =
+            serde_json::from_str(json_str).map_err(|_| BatchError::InvalidOutput)?;
+        Ok(items)
+    }
+
     /// Extracts the first valid embedded JPEG preview in tag priority order:
     /// `JpgFromRaw` -> `PreviewImage` -> `OtherImage` (never `ThumbnailImage`).
     pub async fn extract_raw_preview(
@@ -326,9 +542,27 @@ impl ExifToolAdapter {
         if !file_path.is_absolute() {
             return Err(MetadataError::NonAbsolutePath);
         }
-
         if !file_path.exists() {
             return Err(MetadataError::FileNotFound);
+        }
+        self.run_exiftool_command_paths(args, &[file_path], timeout, max_stdout_bytes)
+            .await
+    }
+
+    async fn run_exiftool_command_paths(
+        &self,
+        args: &[&str],
+        file_paths: &[&Path],
+        timeout: Duration,
+        max_stdout_bytes: usize,
+    ) -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>), MetadataError> {
+        if file_paths.is_empty() {
+            return Err(MetadataError::NonAbsolutePath);
+        }
+        for file_path in file_paths {
+            if !file_path.is_absolute() {
+                return Err(MetadataError::NonAbsolutePath);
+            }
         }
 
         // Acquire process-wide concurrency permit before spawning (cancel-safe).
@@ -370,8 +604,11 @@ impl ExifToolAdapter {
             .take()
             .ok_or(MetadataError::ExecutionFailed { code: None })?;
 
-        let mut path_bytes = file_path.to_string_lossy().into_owned().into_bytes();
-        path_bytes.push(b'\n');
+        let mut path_bytes = Vec::new();
+        for file_path in file_paths {
+            path_bytes.extend_from_slice(file_path.to_string_lossy().as_bytes());
+            path_bytes.push(b'\n');
+        }
 
         // One overall deadline covers stdin write, concurrent stdout/stderr drain, and child exit.
         let io_and_wait = async {
@@ -1405,5 +1642,297 @@ fn main() {{
         let (res, queried) = run_case(only_thumb).await;
         assert_eq!(res, Err(RawPreviewError::NoPreview));
         assert_eq!(queried, vec!["-JpgFromRaw", "-PreviewImage", "-OtherImage"]);
+    }
+
+    #[test]
+    fn batch_timeout_and_output_cap_are_bounded() {
+        assert!(batch_timeout(0) >= DEFAULT_TIMEOUT);
+        assert!(batch_timeout(1) >= DEFAULT_TIMEOUT);
+        assert!(batch_timeout(50) > batch_timeout(10));
+        assert_eq!(batch_output_cap(0), MAX_OUTPUT_BYTES);
+        assert_eq!(batch_output_cap(1), MAX_OUTPUT_BYTES);
+        assert_eq!(batch_output_cap(1000), MAX_BATCH_OUTPUT_BYTES);
+    }
+
+    struct FakeBatchExtractor {
+        calls: std::sync::atomic::AtomicUsize,
+        handler:
+            Box<dyn Fn(&[PathBuf]) -> Result<Vec<Map<String, Value>>, BatchError> + Send + Sync>,
+    }
+
+    impl FakeBatchExtractor {
+        fn new<F>(handler: F) -> Self
+        where
+            F: Fn(&[PathBuf]) -> Result<Vec<Map<String, Value>>, BatchError>
+                + Send
+                + Sync
+                + 'static,
+        {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                handler: Box::new(handler),
+            }
+        }
+
+        fn call_count(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl BatchExtractor for FakeBatchExtractor {
+        fn extract_batch<'a>(
+            &'a self,
+            paths: &'a [PathBuf],
+            _timeout: Duration,
+            _max_output_bytes: usize,
+        ) -> Pin<Box<dyn Future<Output = Result<Vec<Map<String, Value>>, BatchError>> + Send + 'a>>
+        {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let res = (self.handler)(paths);
+            Box::pin(async move { res })
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_matches_results_by_position() {
+        let paths: Vec<PathBuf> = (0..3)
+            .map(|i| PathBuf::from(format!("/fake/photo_{i}.jpg")))
+            .collect();
+        let extractor = FakeBatchExtractor::new(|batch| {
+            // Deliberately emit misleading SourceFile names to prove position matching ignores SourceFile.
+            Ok(batch
+                .iter()
+                .enumerate()
+                .map(|(idx, p)| {
+                    let mut m = Map::new();
+                    m.insert(
+                        "SourceFile".into(),
+                        Value::String(format!("/wrong/order_{}.jpg", 99 - idx)),
+                    );
+                    m.insert(
+                        "IFD0:Model".into(),
+                        Value::String(
+                            p.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    );
+                    m
+                })
+                .collect())
+        });
+
+        let out = extract_batch_with_bisection(&extractor, &paths)
+            .await
+            .expect("bisection ok");
+        assert_eq!(out.len(), 3);
+        for (i, item) in out.into_iter().enumerate() {
+            let map = item.expect("item ok");
+            assert_eq!(
+                map.get("IFD0:Model").and_then(Value::as_str),
+                Some(format!("photo_{i}.jpg").as_str())
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn item_count_mismatch_splits_the_batch() {
+        let paths: Vec<PathBuf> = (0..4)
+            .map(|i| PathBuf::from(format!("/fake/f_{i}.jpg")))
+            .collect();
+        let extractor = FakeBatchExtractor::new(|batch| {
+            if batch.len() > 1 {
+                // Return wrong number of items for any multi-file batch.
+                return Ok(vec![Map::new()]);
+            }
+            let mut m = Map::new();
+            m.insert(
+                "IFD0:Make".into(),
+                Value::String(batch[0].to_string_lossy().into_owned()),
+            );
+            Ok(vec![m])
+        });
+
+        let out = extract_batch_with_bisection(&extractor, &paths)
+            .await
+            .expect("split succeeds");
+        assert_eq!(out.len(), 4);
+        assert!(out.iter().all(Result::is_ok));
+        assert_eq!(extractor.call_count(), 7);
+    }
+
+    #[tokio::test]
+    async fn poison_file_in_batch_of_50_is_isolated_and_49_succeed() {
+        let paths: Vec<PathBuf> = (0..50)
+            .map(|i| PathBuf::from(format!("/fake/img_{i:02}.jpg")))
+            .collect();
+        let poison = PathBuf::from("/fake/img_37.jpg");
+        let poison_for_fn = poison.clone();
+
+        let extractor = FakeBatchExtractor::new(move |batch| {
+            if batch.contains(&poison_for_fn) {
+                return Err(BatchError::Crashed);
+            }
+            Ok(batch
+                .iter()
+                .map(|p| {
+                    let mut m = Map::new();
+                    m.insert(
+                        "IFD0:Model".into(),
+                        Value::String(
+                            p.file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .into_owned(),
+                        ),
+                    );
+                    m
+                })
+                .collect())
+        });
+
+        let out = extract_batch_with_bisection(&extractor, &paths)
+            .await
+            .expect("bisection finishes");
+        assert_eq!(out.len(), 50);
+        for (i, item) in out.iter().enumerate() {
+            if i == 37 {
+                assert_eq!(*item, Err("exiftool_crashed"));
+            } else {
+                assert!(item.is_ok(), "file {i} must succeed");
+            }
+        }
+        assert!(
+            extractor.call_count() <= 13,
+            "1 poison file in 50 must take at most 13 runs, took {}",
+            extractor.call_count()
+        );
+    }
+
+    #[tokio::test]
+    async fn two_poison_files_are_isolated() {
+        let paths: Vec<PathBuf> = (0..20)
+            .map(|i| PathBuf::from(format!("/fake/img_{i:02}.jpg")))
+            .collect();
+        let p1 = PathBuf::from("/fake/img_03.jpg");
+        let p2 = PathBuf::from("/fake/img_16.jpg");
+
+        let extractor = FakeBatchExtractor::new(move |batch| {
+            if batch.contains(&p1) || batch.contains(&p2) {
+                return Err(BatchError::InvalidOutput);
+            }
+            Ok(batch.iter().map(|_| Map::new()).collect())
+        });
+
+        let out = extract_batch_with_bisection(&extractor, &paths)
+            .await
+            .expect("bisection finishes");
+        assert_eq!(out.len(), 20);
+        for (i, item) in out.iter().enumerate() {
+            if i == 3 || i == 16 {
+                assert_eq!(*item, Err("invalid_output"));
+            } else {
+                assert!(item.is_ok(), "file {i} must succeed");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn timeout_in_batch_splits_it() {
+        let paths: Vec<PathBuf> = (0..6)
+            .map(|i| PathBuf::from(format!("/fake/t_{i}.jpg")))
+            .collect();
+        let slow = PathBuf::from("/fake/t_4.jpg");
+        let extractor = FakeBatchExtractor::new(move |batch| {
+            if batch.contains(&slow) {
+                return Err(BatchError::Timeout);
+            }
+            Ok(batch.iter().map(|_| Map::new()).collect())
+        });
+
+        let out = extract_batch_with_bisection(&extractor, &paths)
+            .await
+            .expect("split ok");
+        assert_eq!(out[4], Err("timeout"));
+        assert_eq!(out.iter().filter(|r| r.is_ok()).count(), 5);
+    }
+
+    #[tokio::test]
+    async fn single_failing_file_is_marked_failed_with_a_code() {
+        let paths = vec![PathBuf::from("/fake/only_bad.jpg")];
+        let extractor = FakeBatchExtractor::new(|_| Err(BatchError::OutputTooLarge));
+        let out = extract_batch_with_bisection(&extractor, &paths)
+            .await
+            .expect("single failure returns item error");
+        assert_eq!(out, vec![Err("output_too_large")]);
+    }
+
+    #[tokio::test]
+    async fn real_exiftool_batch_of_three_files_keeps_order() {
+        let adapter = ExifToolAdapter::new().expect("ExifTool must be available");
+        let fixtures = fixtures_dir();
+        let paths = vec![
+            fixtures.join("image_orientation_1.jpg"),
+            fixtures.join("image_orientation_6.jpg"),
+            fixtures.join("image_plain.png"),
+        ];
+
+        let items = adapter
+            .extract_metadata_batch(&paths, None, None)
+            .await
+            .expect("batch of 3 must succeed");
+        assert_eq!(items.len(), 3);
+
+        // Positional order check: 1st is orientation 1 JPEG, 2nd is orientation 6 JPEG, 3rd is PNG.
+        assert_eq!(
+            items[0].get("File:FileType").and_then(Value::as_str),
+            Some("JPEG")
+        );
+        assert_eq!(
+            items[0].get("IFD0:Orientation").and_then(Value::as_i64),
+            Some(1)
+        );
+        assert_eq!(
+            items[1].get("File:FileType").and_then(Value::as_str),
+            Some("JPEG")
+        );
+        assert_eq!(
+            items[1].get("IFD0:Orientation").and_then(Value::as_i64),
+            Some(6)
+        );
+        assert_eq!(
+            items[2].get("File:FileType").and_then(Value::as_str),
+            Some("PNG")
+        );
+    }
+
+    #[tokio::test]
+    async fn real_exiftool_unknown_file_type_constant_matches() {
+        let adapter = ExifToolAdapter::new().expect("ExifTool must be available");
+        let temp = tempdir().expect("tempdir");
+        let bin_path = temp.path().join("unknown_blob.bin");
+        std::fs::write(
+            &bin_path,
+            [0x13u8, 0x37, 0x99, 0xAA, 0xBB, 0xCC, 0x00, 0xFF],
+        )
+        .expect("write binary blob");
+
+        let items = adapter
+            .extract_metadata_batch(&[bin_path], None, None)
+            .await
+            .expect("exiftool returns JSON item");
+        assert_eq!(items.len(), 1);
+        let err_val = items[0]
+            .get("ExifTool:Error")
+            .and_then(Value::as_str)
+            .expect("ExifTool:Error must be present");
+        assert_eq!(err_val, EXIFTOOL_UNKNOWN_FILE_TYPE);
+        let norm = normalize_exiftool_item(&items[0], "unknown_blob.bin", 1_000, false, 2026);
+        assert_eq!(
+            norm.extraction_status,
+            MetadataExtractionStatus::Unsupported
+        );
+        assert_eq!(norm.error_code, None);
     }
 }

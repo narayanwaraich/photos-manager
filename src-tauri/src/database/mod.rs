@@ -3,6 +3,7 @@ pub mod derivatives;
 pub mod files;
 pub mod folders;
 pub mod jobs;
+pub mod metadata;
 pub mod models;
 pub mod roots;
 pub mod scan;
@@ -13,6 +14,7 @@ pub use derivatives::*;
 pub use files::*;
 pub use folders::*;
 pub use jobs::*;
+pub use metadata::*;
 pub use models::*;
 pub use roots::*;
 pub use scan::*;
@@ -77,6 +79,9 @@ pub fn now_ms() -> Result<i64, CatalogueError> {
 
 /// Key in `app_settings` for the opt-in automatic scan setting (TASK-1G decision o, default false).
 pub const AUTO_SCAN_SETTING_KEY: &str = "auto_scan";
+
+/// Key in `app_settings` for background metadata and thumbnail preparation (TASK-3A A7, default true).
+pub const BACKGROUND_WORK_ENABLED_SETTING_KEY: &str = "background_work_enabled";
 
 /// Key in `app_settings` for the startup decoder capability signature (TASK-2A R11b, D46).
 pub const DECODER_SIGNATURE_SETTING_KEY: &str = "decoder_signature";
@@ -208,6 +213,42 @@ pub async fn set_auto_scan(
          ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms;",
     )
     .bind(AUTO_SCAN_SETTING_KEY)
+    .bind(value_json)
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Reads the `background_work_enabled` boolean setting from `app_settings`, defaulting to `true` when absent.
+pub async fn get_background_work_enabled(
+    conn: &mut SqliteConnection,
+) -> Result<bool, CatalogueError> {
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT value_json FROM app_settings WHERE key = ?;")
+            .bind(BACKGROUND_WORK_ENABLED_SETTING_KEY)
+            .fetch_optional(&mut *conn)
+            .await?;
+
+    match row {
+        Some((value_json,)) => serde_json::from_str::<bool>(&value_json)
+            .map_err(|_| CatalogueError::InvalidEnum("background_work_enabled".to_string())),
+        None => Ok(true),
+    }
+}
+
+/// Persists the `background_work_enabled` boolean setting into `app_settings`.
+pub async fn set_background_work_enabled(
+    conn: &mut SqliteConnection,
+    enabled: bool,
+    now_ms: i64,
+) -> Result<(), CatalogueError> {
+    let value_json = if enabled { "true" } else { "false" };
+    sqlx::query(
+        "INSERT INTO app_settings (key, value_json, updated_at_ms) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms;",
+    )
+    .bind(BACKGROUND_WORK_ENABLED_SETTING_KEY)
     .bind(value_json)
     .bind(now_ms)
     .execute(&mut *conn)
@@ -1666,7 +1707,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 8, "8 migrations must be successfully applied");
+        assert_eq!(count_row.0, 9, "9 migrations must be successfully applied");
 
         // 2. Verify jobs table exists
         let table_row: Option<(String,)> = sqlx::query_as(
@@ -1882,7 +1923,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 8, "Migration 8 must be applied");
+        assert_eq!(count_row.0, 9, "Migration 9 must be applied");
 
         let table_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'derivatives';",
@@ -1916,7 +1957,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 8, "Migration 8 must be applied");
+        assert_eq!(count_row.0, 9, "Migration 9 must be applied");
 
         let idx_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_derivatives_last_used';",
@@ -1935,6 +1976,36 @@ mod tests {
         assert!(cols.contains(&"size_bytes"));
         assert!(cols.contains(&"last_used_at_ms"));
 
+        assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
+    }
+
+    #[tokio::test]
+    async fn migration_9_applies_and_guard_test_passes() {
+        let temp_dir = tempdir().expect("tempdir");
+        let db_path = temp_dir.path().join("migration_9.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+        let mut conn = pool.acquire().await.expect("acquire");
+
+        let count_row: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1;")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("count migrations");
+        assert_eq!(count_row.0, 9, "Migration 9 must be applied");
+
+        for table in ["asset_metadata", "asset_metadata_dump"] {
+            let table_exists: (i64,) = sqlx::query_as(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?;",
+            )
+            .bind(table)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("check table");
+            assert_eq!(table_exists.0, 1, "{table} must exist");
+        }
+
+        // Verify D38: both asset_metadata (WITHOUT ROWID PK) and asset_metadata_dump (UNIQUE)
+        // have asset_id as leftmost index column.
         assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
     }
 

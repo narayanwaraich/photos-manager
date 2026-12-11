@@ -19,6 +19,10 @@ import {
   type ListAssetsResponse,
   AssetDetailSchema,
   type AssetDetail,
+  AssetDetailsSchema,
+  type AssetDetails,
+  BackgroundStatusSchema,
+  type BackgroundStatus,
   ThumbnailStatsSchema,
   type ThumbnailStats,
   CacheInfoSchema,
@@ -226,4 +230,39 @@ export async function listFolders(
   rootId: string,
 ): Promise<CommandResult<FolderTreeNode[]>> {
   return invokeCommand("list_folders", { rootId }, z.array(FolderTreeNodeSchema));
+}
+
+/**
+ * Fetches curated metadata, exposure, coordinates, and extraction status for one asset (no path, no dump).
+ */
+export async function getAssetDetails(assetId: string): Promise<CommandResult<AssetDetails>> {
+  return invokeCommand("get_asset_details", { assetId }, AssetDetailsSchema);
+}
+
+/**
+ * Reads whether background metadata and thumbnail preparation is enabled (default true).
+ */
+export async function getBackgroundWork(): Promise<CommandResult<boolean>> {
+  return invokeCommand("get_background_work", undefined, z.boolean());
+}
+
+/**
+ * Persists whether background metadata and thumbnail preparation is enabled.
+ */
+export async function setBackgroundWork(enabled: boolean): Promise<CommandResult<boolean>> {
+  return invokeCommand("set_background_work", { enabled }, z.boolean());
+}
+
+/**
+ * Reads numeric background metadata & thumbnail progress counts.
+ */
+export async function getBackgroundStatus(): Promise<CommandResult<BackgroundStatus>> {
+  return invokeCommand("get_background_status", undefined, BackgroundStatusSchema);
+}
+
+/**
+ * Manually wakes background metadata/thumbnail work ("Try again" action).
+ */
+export async function startBackgroundWork(): Promise<CommandResult<null>> {
+  return invokeCommand("start_background_work", undefined, z.null());
 }

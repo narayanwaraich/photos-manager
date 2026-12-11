@@ -865,30 +865,44 @@ async fn run_dispatched_job(
     }
 }
 
-async fn mark_asset_error_if_openable(
-    shared: &Arc<SchedulerShared>,
+/// Shared R11(a) / D46(a) helper: verifies off-executor that the original file is still
+/// openable and that its root and file are still active/accessible in the catalogue.
+pub async fn is_original_and_root_still_accessible(
+    pool: &SqlitePool,
     asset_id: &AssetId,
     orig_path: &Path,
-) {
+) -> bool {
     let orig_for_recheck = orig_path.to_path_buf();
     let still_openable =
         tokio::task::spawn_blocking(move || std::fs::File::open(&orig_for_recheck).is_ok())
             .await
             .unwrap_or(false);
 
-    if still_openable {
+    if !still_openable {
+        return false;
+    }
+
+    if let Ok(mut conn) = pool.acquire().await {
+        return matches!(
+            get_asset_for_derivative(&mut conn, asset_id).await,
+            Ok(Some(src))
+                if src.root_status == RootStatus::Active
+                    && src.file_status != FileStatus::Inaccessible
+                    && src.file_status != FileStatus::Missing
+        );
+    }
+    false
+}
+
+async fn mark_asset_error_if_openable(
+    shared: &Arc<SchedulerShared>,
+    asset_id: &AssetId,
+    orig_path: &Path,
+) {
+    if is_original_and_root_still_accessible(&shared.pool, asset_id, orig_path).await {
         if let Ok(mut conn) = shared.pool.acquire().await {
-            let still_active = matches!(
-                get_asset_for_derivative(&mut conn, asset_id).await,
-                Ok(Some(src))
-                    if src.root_status == RootStatus::Active
-                        && src.file_status != FileStatus::Inaccessible
-                        && src.file_status != FileStatus::Missing
-            );
-            if still_active {
-                let ts = now_ms().unwrap_or(0);
-                let _ = mark_asset_error(&mut conn, asset_id, ts).await;
-            }
+            let ts = now_ms().unwrap_or(0);
+            let _ = mark_asset_error(&mut conn, asset_id, ts).await;
         }
     }
 }
@@ -4692,6 +4706,23 @@ mod tests {
             }
         }
         assert!(ok_count >= 5, "good originals must produce derivatives");
+
+        // Commit 1 extension (TASK-3A A): run the real metadata job over the same originals tree.
+        let _ = crate::metadata::ExifToolAdapter::new().expect("ExifTool must be available for T0");
+        let cancel_flag = std::sync::atomic::AtomicBool::new(false);
+        let meta_outcome = crate::jobs::metadata::run_metadata_job_for_root(
+            &pool,
+            &root_id,
+            &crate::metadata::SystemBatchExtractor,
+            &cancel_flag,
+            |_| {},
+        )
+        .await;
+        assert_eq!(
+            meta_outcome,
+            crate::jobs::metadata::MetadataJobOutcome::Completed,
+            "metadata job over T0 tree must complete"
+        );
 
         assert_tree_unchanged(&root_path, &before);
     }

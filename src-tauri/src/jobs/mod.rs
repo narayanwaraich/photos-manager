@@ -3,7 +3,16 @@ use std::collections::{HashMap, HashSet};
 use std::future::Future;
 #[cfg(test)]
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+
+pub mod background;
+pub mod metadata;
+
+pub use background::{
+    next_background_task, BackgroundCoordinator, BackgroundCountDto, BackgroundRootState,
+    BackgroundSchedulerState, BackgroundStatusDto, BackgroundTask, ThumbnailBackgroundCountDto,
+};
 
 use crate::commands::error::{fixed_message_for_code, IpcError};
 use crate::database::{self, FinalizeJobParams, NewJobParams};
@@ -69,17 +78,19 @@ impl From<&str> for JobId {
     }
 }
 
-/// Typed job kind (Decision a: only Scan in Phase 1).
+/// Typed job kind (`scan` in Phase 1, `metadata` in Phase 3A).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum JobKind {
     Scan,
+    Metadata,
 }
 
 impl JobKind {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Scan => "scan",
+            Self::Metadata => "metadata",
         }
     }
 }
@@ -237,6 +248,7 @@ pub struct JobManager {
     active_jobs: Mutex<HashMap<JobId, RunningJob>>,
     in_flight_checks: Arc<Mutex<HashSet<RootId>>>,
     watcher_manager: Option<Arc<crate::watcher::WatcherManager>>,
+    background_coordinator: Mutex<Option<Arc<BackgroundCoordinator>>>,
     #[cfg(test)]
     test_deps: Mutex<Option<JobManagerTestDeps>>,
 }
@@ -265,9 +277,27 @@ impl JobManager {
             active_jobs: Mutex::new(HashMap::new()),
             in_flight_checks,
             watcher_manager,
+            background_coordinator: Mutex::new(None),
             #[cfg(test)]
             test_deps: Mutex::new(None),
         }
+    }
+
+    /// Attaches the background coordinator so scans cancel running background tasks
+    /// and notify on completed scans (Signal 1, TASK-3A A7).
+    pub fn set_background_coordinator(&self, bg: Arc<BackgroundCoordinator>) {
+        let mut guard = self
+            .background_coordinator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(bg);
+    }
+
+    fn get_background_coordinator(&self) -> Option<Arc<BackgroundCoordinator>> {
+        self.background_coordinator
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     #[cfg(test)]
@@ -620,6 +650,11 @@ impl JobManager {
             wm.clear_changes_detected(&root_id);
         }
 
+        let bg_coord = self.get_background_coordinator();
+        if let Some(ref bg) = bg_coord {
+            bg.on_scan_started(&root_id);
+        }
+
         // 5. Emit started event (Decision g)
         sink(ScanEvent::Started {
             job_id: job_id.clone(),
@@ -652,16 +687,33 @@ impl JobManager {
             .await
         };
 
-        // 7. Spawn panic-isolated supervisor (Decision h)
-        run_tracked_job(
+        let was_completed = Arc::new(AtomicBool::new(false));
+        let was_completed_for_sink = Arc::clone(&was_completed);
+        let wrapped_sink = move |event: ScanEvent| {
+            if matches!(&event, ScanEvent::Finished { outcome, .. } if outcome == "completed") {
+                was_completed_for_sink.store(true, Ordering::SeqCst);
+            }
+            sink(event);
+        };
+
+        // 7. Spawn panic-isolated supervisor (Decision h); hook in caller without changing run_tracked_job.
+        let root_id_for_bg = root_id.clone();
+        let handle = run_tracked_job(
             self.pool.clone(),
             job_id.clone(),
             root_id,
             Arc::clone(self),
             scan_fut,
             watch_rx,
-            sink,
+            wrapped_sink,
         );
+
+        if let Some(bg) = bg_coord {
+            tokio::spawn(async move {
+                let _ = handle.await;
+                bg.on_scan_ended(&root_id_for_bg, was_completed.load(Ordering::SeqCst));
+            });
+        }
 
         Ok(StartScanResult { job_id })
     }

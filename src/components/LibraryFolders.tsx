@@ -17,6 +17,7 @@ import {
   type ScanEvent,
 } from "../lib/tauri";
 import { cacheText } from "../lib/cacheText";
+import { BackgroundStatus } from "./BackgroundStatus";
 import {
   AUTO_SCAN_CANCELLED_BODY,
   AUTO_SCAN_CHECKBOX_LABEL,
@@ -1051,6 +1052,12 @@ export function LibraryFolders({
           </select>
         </label>
       </div>
+
+      <BackgroundStatus
+        scanActive={
+          Object.keys(activeScans).length > 0 || roots.some((r) => r.activeJobId !== null)
+        }
+      />
     </section>
   );
 }

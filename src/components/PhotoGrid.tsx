@@ -15,6 +15,13 @@ import {
   type ThumbnailStats,
 } from "../lib/tauri";
 import { columnsFor, computeVisibleRange } from "../lib/gridLayout";
+import {
+  formatCamera,
+  formatCoordinates,
+  formatDateTaken,
+  formatDimensions,
+  formatFileSize,
+} from "../lib/metadataText";
 import { isStale, windowsForRange, windowsToKeep } from "../lib/gridWindows";
 import { buildWantedList } from "../lib/wantedList";
 import { summariseFrames, type FrameSummary } from "../lib/frameMeter";
@@ -88,12 +95,6 @@ interface PhotoGridProps {
   filter?: LibrarySelection;
   viewerOpen?: boolean;
   onViewerOpenChange?: (open: boolean) => void;
-}
-
-function formatByteSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function formatModifiedDate(ms: number): string {
@@ -1136,15 +1137,46 @@ export function PhotoGrid({
                   {viewerDetail && (
                     <>
                       {" · "}
-                      {formatByteSize(viewerDetail.sizeBytes)}
+                      {formatFileSize(viewerDetail.sizeBytes)}
                       {" · "}
-                      {formatModifiedDate(viewerDetail.modifiedAtMs)}
+                      {viewerDetail.details
+                        ? formatDateTaken(
+                            viewerDetail.details.dateTakenMs,
+                            viewerDetail.details.dateTakenSource,
+                          )
+                        : formatModifiedDate(viewerDetail.modifiedAtMs)}
+                      {viewerDetail.details && (
+                        <>
+                          {viewerDetail.details.width && viewerDetail.details.height
+                            ? ` · ${formatDimensions(viewerDetail.details.width, viewerDetail.details.height)}`
+                            : ""}
+                          {(viewerDetail.details.cameraMake ||
+                            viewerDetail.details.cameraModel ||
+                            viewerDetail.details.lensModel) &&
+                            ` · ${formatCamera(
+                              viewerDetail.details.cameraMake,
+                              viewerDetail.details.cameraModel,
+                              viewerDetail.details.lensModel,
+                            )}`}
+                          {viewerDetail.details.latitude !== null &&
+                            viewerDetail.details.longitude !== null &&
+                            ` · ${formatCoordinates(
+                              viewerDetail.details.latitude,
+                              viewerDetail.details.longitude,
+                            )}`}
+                        </>
+                      )}
                       {" · "}
                       {viewerDetail.rootName}
                     </>
                   )}
                   {viewerDetailError && ` · ${viewerDetailError}`}
                 </div>
+                {viewerDetail?.details?.caption && (
+                  <div style={{ fontSize: "0.8rem", color: "#e2e8f0", marginTop: "0.2rem" }}>
+                    {viewerDetail.details.caption}
+                  </div>
+                )}
               </div>
 
               <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>

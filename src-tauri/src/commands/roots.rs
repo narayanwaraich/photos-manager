@@ -462,9 +462,12 @@ pub async fn preview_remove_root(
 pub async fn remove_root(
     pool: tauri::State<'_, SqlitePool>,
     watcher: tauri::State<'_, Arc<crate::watcher::WatcherManager>>,
+    bg: tauri::State<'_, Arc<crate::jobs::BackgroundCoordinator>>,
     root_id: String,
     expected_files: i64,
 ) -> Result<(), IpcError> {
+    let typed_id = RootId::from(root_id.clone());
+    bg.cancel_and_wait_for_root(&typed_id).await;
     remove_root_impl_with_watcher(&pool, &root_id, expected_files, Some(&watcher)).await
 }
 

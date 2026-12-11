@@ -193,6 +193,30 @@ export const ListAssetsResponseSchema = z.object({
 
 export type ListAssetsResponse = z.infer<typeof ListAssetsResponseSchema>;
 
+export const AssetCuratedDetailsSchema = z.object({
+  width: z.number().int().nullable(),
+  height: z.number().int().nullable(),
+  orientation: z.number().int().nullable(),
+  dateTakenMs: z.number().int().nullable(),
+  dateTakenSource: z.string().nullable(),
+  tzOffsetMin: z.number().int().nullable(),
+  cameraMake: z.string().nullable(),
+  cameraModel: z.string().nullable(),
+  lensModel: z.string().nullable(),
+  iso: z.number().int().nullable(),
+  aperture: z.number().nullable(),
+  shutterSpeed: z.string().nullable(),
+  focalLength: z.number().nullable(),
+  latitude: z.number().nullable(),
+  longitude: z.number().nullable(),
+  caption: z.string().nullable(),
+  extractionStatus: z.string().nullable(),
+  errorCode: z.string().nullable(),
+  isFavorite: z.boolean(),
+});
+
+export type AssetCuratedDetails = z.infer<typeof AssetCuratedDetailsSchema>;
+
 export const AssetDetailSchema = z.object({
   assetId: z.string(),
   name: z.string(),
@@ -203,9 +227,60 @@ export const AssetDetailSchema = z.object({
   available: z.boolean(),
   hasError: z.boolean(),
   version: z.number().int(),
+  details: AssetCuratedDetailsSchema.optional(),
 });
 
 export type AssetDetail = z.infer<typeof AssetDetailSchema>;
+
+export const AssetDetailsSchema = z.object({
+  assetId: z.string(),
+  name: z.string(),
+  format: z.string().nullable(),
+  sizeBytes: z.number().int().nonnegative(),
+  modifiedAtMs: z.number().int(),
+  rootName: z.string(),
+  available: z.boolean(),
+  hasError: z.boolean(),
+  version: z.number().int(),
+  width: z.number().int().nullable(),
+  height: z.number().int().nullable(),
+  orientation: z.number().int().nullable(),
+  dateTakenMs: z.number().int().nullable(),
+  dateTakenSource: z.string().nullable(),
+  tzOffsetMin: z.number().int().nullable(),
+  cameraMake: z.string().nullable(),
+  cameraModel: z.string().nullable(),
+  lensModel: z.string().nullable(),
+  iso: z.number().int().nullable(),
+  aperture: z.number().nullable(),
+  shutterSpeed: z.string().nullable(),
+  focalLength: z.number().nullable(),
+  latitude: z.number().nullable(),
+  longitude: z.number().nullable(),
+  caption: z.string().nullable(),
+  extractionStatus: z.string().nullable(),
+  errorCode: z.string().nullable(),
+  isFavorite: z.boolean(),
+});
+
+export type AssetDetails = z.infer<typeof AssetDetailsSchema>;
+
+export const BackgroundStatusSchema = z.object({
+  enabled: z.boolean(),
+  running: z.enum(["none", "metadata", "thumbnails"]),
+  metadata: z.object({
+    done: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+  }),
+  thumbnails: z.object({
+    done: z.number().int().nonnegative(),
+    total: z.number().int().nonnegative(),
+    stoppedForSpace: z.boolean(),
+  }),
+  lastErrorCode: z.string().nullable().optional(),
+});
+
+export type BackgroundStatus = z.infer<typeof BackgroundStatusSchema>;
 
 export const ThumbnailStatsSchema = z.object({
   requested: z.number().int().nonnegative(),

@@ -14,7 +14,7 @@ pub mod smoke;
 pub mod watcher;
 
 use std::path::Path;
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// Startup error covering all failure modes during application initialization (spec §12.1, D7).
 #[derive(Debug, thiserror::Error, Clone, PartialEq, Eq)]
@@ -149,6 +149,11 @@ pub fn run() {
             commands::get_thumbnail_stats,
             commands::get_cache_info,
             commands::set_cache_cap,
+            commands::get_background_work,
+            commands::set_background_work,
+            commands::get_background_status,
+            commands::start_background_work,
+            commands::get_asset_details,
         ])
         // Register asynchronous custom URI scheme protocol for on-demand derivatives (spec §7.2, TASK-2A l)
         // macOS: asset-thumb://localhost/<asset_id>/<kind>[?v=<version>]
@@ -267,11 +272,21 @@ pub fn run() {
 
                     let active_checks = commands::ActiveReachableChecks::default();
                     let watcher_manager = std::sync::Arc::new(watcher::WatcherManager::new_real());
+                    let background_coordinator = jobs::BackgroundCoordinator::new(
+                        pool.clone(),
+                        std::sync::Arc::clone(&active_checks.0),
+                    );
+                    let app_handle_for_bg = app.handle().clone();
+                    background_coordinator.set_notice_callback(std::sync::Arc::new(move || {
+                        let _ = app_handle_for_bg.emit("background-status-changed", ());
+                    }));
                     let job_manager = std::sync::Arc::new(jobs::JobManager::new_with_deps(
                         pool.clone(),
                         std::sync::Arc::clone(&active_checks.0),
                         Some(std::sync::Arc::clone(&watcher_manager)),
                     ));
+                    job_manager
+                        .set_background_coordinator(std::sync::Arc::clone(&background_coordinator));
                     let protected_ctx = library::ProtectedContext::from_environment(&app_data_dir);
                     let cache_svc = std::sync::Arc::clone(&derivative_service);
                     tauri::async_runtime::spawn(async move {
@@ -293,11 +308,13 @@ pub fn run() {
                     app.manage(commands::DialogGuard::default());
                     app.manage(std::sync::Arc::clone(&watcher_manager));
                     app.manage(std::sync::Arc::clone(&job_manager));
+                    app.manage(std::sync::Arc::clone(&background_coordinator));
                     if let Err(startup_err) = show_main_window(app.handle()) {
                         eprintln!("startup failed [{}]: {}", startup_err.code(), startup_err);
                         show_startup_error_dialog(&startup_err);
                         std::process::exit(1);
                     }
+                    background_coordinator.spawn_loop();
                     watcher::spawn_watcher_and_scheduler(
                         pool,
                         std::sync::Arc::clone(&active_checks.0),

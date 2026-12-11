@@ -1182,3 +1182,254 @@ async fn bench_sqlite_variant_pragmas_apply_to_pool_connections() {
     drop(conn);
     mmap_pool.close().await;
 }
+
+#[tokio::test]
+#[ignore = "ExifTool batch size throughput benchmark (TASK-3A A2); optional PM_BENCH_DIR"]
+async fn bench_exiftool_batch_sizes() {
+    let adapter = crate::metadata::ExifToolAdapter::new().expect("ExifTool must be available");
+    let _temp_holder;
+    let mut files: Vec<PathBuf> = if let Ok(dir) = std::env::var("PM_BENCH_DIR") {
+        let mut found = Vec::new();
+        for entry in walkdir::WalkDir::new(&dir).into_iter().flatten() {
+            if entry.file_type().is_file() {
+                if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
+                    if ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg") {
+                        found.push(entry.path().to_path_buf());
+                    }
+                }
+            }
+        }
+        found.sort();
+        assert!(
+            found.len() >= 100,
+            "PM_BENCH_DIR must contain at least 100 JPEGs (found {})",
+            found.len()
+        );
+        found.into_iter().take(200).collect()
+    } else {
+        let dir = tempdir().expect("tempdir");
+        let processor = VipsImageProcessor::new().expect("VipsImageProcessor");
+        let mut generated = Vec::with_capacity(200);
+        for i in 0..200usize {
+            let p = dir.path().join(format!("IMG_{i:06}.jpg"));
+            let rgb = render_distinct_64x64_rgb(i);
+            processor
+                .write_rgb_jpeg(&rgb, 64, 64, &p, 80)
+                .expect("write jpeg");
+            generated.push(p);
+        }
+        _temp_holder = dir;
+        generated
+    };
+
+    if files.len() > 200 {
+        files.truncate(200);
+    }
+    let total_files = files.len();
+
+    for size in [1usize, 10, 25, 50, 100] {
+        let started = Instant::now();
+        let mut processed = 0usize;
+        for chunk in files.chunks(size) {
+            let items = adapter
+                .extract_metadata_batch(chunk, None, None)
+                .await
+                .expect("batch extraction");
+            assert_eq!(items.len(), chunk.len());
+            processed += items.len();
+        }
+        let secs = started.elapsed().as_secs_f64();
+        let per_sec = processed as f64 / secs.max(0.0001);
+        println!(
+            "BENCH exiftool_batch size={size} files={total_files} seconds={secs:.3} per_second={per_sec:.2}"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "Metadata queue query plan & 100k timing benchmark (TASK-3A A3, A7)"]
+async fn bench_metadata_queue_query() {
+    let temp = tempdir().expect("tempdir");
+    let db_path = temp.path().join("bench_meta_queue.db");
+    let setup_pool = init_bench_pool(&db_path, SqliteBenchVariant::Mmap256).await;
+
+    sqlx::query(
+        "INSERT INTO library_roots (
+           id, label, path_display, path_native, status,
+           follow_symlinks, include_hidden, created_at_ms, updated_at_ms
+         ) VALUES ('r1', 'Bench', '/bench', X'2f62656e6368', 'active', 0, 0, 1000, 1000);",
+    )
+    .execute(&setup_pool)
+    .await
+    .expect("insert root");
+
+    sqlx::query(
+        "INSERT INTO folders (
+           id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+         ) VALUES ('f_root', 'r1', NULL, '', '', X'', X'', 'present');",
+    )
+    .execute(&setup_pool)
+    .await
+    .expect("insert root folder");
+
+    let total: i64 = 100_000;
+    sqlx::query(
+        "WITH RECURSIVE cnt(x) AS (
+           SELECT 0
+           UNION ALL
+           SELECT x + 1 FROM cnt WHERE x + 1 < ?
+         )
+         INSERT INTO files (
+           id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+           size_bytes, modified_at_ms, status, created_in_catalog_at_ms, updated_at_ms
+         )
+         SELECT printf('f_%06d', x), 'r1', 'f_root', printf('IMG_%06d.jpg', x), 'jpg',
+                printf('IMG_%06d.jpg', x), CAST(printf('IMG_%06d.jpg', x) AS BLOB),
+                CAST(printf('IMG_%06d.jpg', x) AS BLOB), 1024, 1700000000000 + (x / 25) * 1000,
+                'present', 1000, 1000
+         FROM cnt;",
+    )
+    .bind(total)
+    .execute(&setup_pool)
+    .await
+    .expect("insert 100k files");
+
+    sqlx::query(
+        "WITH RECURSIVE cnt(x) AS (
+           SELECT 0
+           UNION ALL
+           SELECT x + 1 FROM cnt WHERE x + 1 < ?
+         )
+         INSERT INTO assets (
+           id, kind, primary_file_id, format, is_favorite, status,
+           created_in_catalog_at_ms, updated_at_ms
+         )
+         SELECT printf('a_%06d', x), 'image', printf('f_%06d', x), 'jpeg', 0, 'present', 1000, 1000
+         FROM cnt;",
+    )
+    .bind(total)
+    .execute(&setup_pool)
+    .await
+    .expect("insert 100k assets");
+
+    // 1. Mark all 100k assets done in asset_metadata
+    sqlx::query(
+        "INSERT INTO asset_metadata (
+           asset_id, extraction_status, error_code, metadata_version, extracted_at_ms,
+           source_size_bytes, source_modified_at_ms, source_name, caption, truncated
+         )
+         SELECT a.id, 'success', NULL, ?, 2000, f.size_bytes, f.modified_at_ms, f.name, NULL, 0
+         FROM assets a
+         JOIN files f ON a.primary_file_id = f.id;",
+    )
+    .bind(crate::metadata::METADATA_VERSION)
+    .execute(&setup_pool)
+    .await
+    .expect("mark all 100k done");
+    setup_pool.close().await;
+
+    let pool = init_bench_pool(&db_path, SqliteBenchVariant::Mmap256).await;
+    let root_id = crate::domain::RootId::from("r1");
+
+    // Print EXPLAIN QUERY PLAN for both queries
+    {
+        let mut conn = pool.acquire().await.expect("acquire");
+        let batch_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::database::select_metadata_queue_batch_sql(false)
+        ))
+        .bind("r1")
+        .bind(crate::metadata::METADATA_VERSION)
+        .bind(crate::metadata::METADATA_BATCH_SIZE as i64)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("plan batch");
+        println!("PLAN select_metadata_queue_batch:");
+        for (_, _, _, line) in &batch_plan {
+            println!("  {line}");
+        }
+
+        let has_plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(&format!(
+            "EXPLAIN QUERY PLAN {}",
+            crate::database::has_pending_metadata_sql()
+        ))
+        .bind("r1")
+        .bind(crate::metadata::METADATA_VERSION)
+        .fetch_all(&mut *conn)
+        .await
+        .expect("plan has");
+        println!("PLAN has_pending_metadata_for_root:");
+        for (_, _, _, line) in &has_plan {
+            println!("  {line}");
+        }
+    }
+
+    // Measure "nothing to do" (100k done)
+    let mut nothing_ms = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let t0 = Instant::now();
+        let mut conn = pool.acquire().await.expect("acquire");
+        let has_work = crate::database::has_pending_metadata_for_root(
+            &mut conn,
+            &root_id,
+            crate::metadata::METADATA_VERSION,
+        )
+        .await
+        .expect("has_pending");
+        assert!(!has_work);
+        nothing_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    nothing_ms.sort_by(|a, b| a.total_cmp(b));
+
+    // Delete asset_metadata so 0 are done -> measure "first batch"
+    sqlx::query("DELETE FROM asset_metadata;")
+        .execute(&pool)
+        .await
+        .expect("clear asset_metadata");
+    pool.close().await;
+
+    let pool2 = init_bench_pool(&db_path, SqliteBenchVariant::Mmap256).await;
+    let mut first_batch_ms = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let t0 = Instant::now();
+        let mut conn = pool2.acquire().await.expect("acquire");
+        let batch = crate::database::select_metadata_queue_batch(
+            &mut conn,
+            &root_id,
+            crate::metadata::METADATA_VERSION,
+            None,
+            crate::metadata::METADATA_BATCH_SIZE as i64,
+        )
+        .await
+        .expect("first batch");
+        assert_eq!(batch.len(), crate::metadata::METADATA_BATCH_SIZE);
+        first_batch_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    first_batch_ms.sort_by(|a, b| a.total_cmp(b));
+
+    // Measure get_background_status p50 at 100k while a fake task runs (no recount).
+    let bg = crate::jobs::BackgroundCoordinator::new(
+        pool2.clone(),
+        std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
+    );
+    bg.set_running_counts_for_test("metadata", 12_300, 100_000);
+    let mut status_ms = Vec::with_capacity(30);
+    for _ in 0..30 {
+        let t0 = Instant::now();
+        let st = crate::commands::get_background_status_impl(&bg)
+            .await
+            .expect("status");
+        assert_eq!(st.metadata.done, 12_300);
+        status_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+    }
+    status_ms.sort_by(|a, b| a.total_cmp(b));
+
+    println!(
+        "BENCH metadata_queue_100k nothing_to_do_p50_ms={:.3} nothing_to_do_p95_ms={:.3} first_batch_p50_ms={:.3} first_batch_p95_ms={:.3} background_status_running_p50_ms={:.4}",
+        nothing_ms[14],
+        nothing_ms[28],
+        first_batch_ms[14],
+        first_batch_ms[28],
+        status_ms[14],
+    );
+}

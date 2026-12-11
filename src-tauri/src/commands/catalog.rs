@@ -4,8 +4,8 @@ use thiserror::Error;
 
 use crate::commands::error::{fixed_message_for_code, IpcError};
 use crate::database::{
-    count_assets_by_filter, get_asset_detail, list_assets_page, list_folders_for_root, AssetFilter,
-    AssetListCursor, ListAssetsFilter,
+    count_assets_by_filter, get_asset_detail, get_asset_metadata_details, list_assets_page,
+    list_folders_for_root, AssetFilter, AssetListCursor, ListAssetsFilter,
 };
 use crate::domain::{AssetId, AssetStatus, CatalogueError, RootId, RootStatus};
 
@@ -84,7 +84,31 @@ pub struct ListAssetsResponseDto {
     pub next_cursor: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetCuratedDetailsDto {
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub orientation: Option<i64>,
+    pub date_taken_ms: Option<i64>,
+    pub date_taken_source: Option<String>,
+    pub tz_offset_min: Option<i64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub iso: Option<i64>,
+    pub aperture: Option<f64>,
+    pub shutter_speed: Option<String>,
+    pub focal_length: Option<f64>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub caption: Option<String>,
+    pub extraction_status: Option<String>,
+    pub error_code: Option<String>,
+    pub is_favorite: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AssetDetailDto {
     pub asset_id: String,
@@ -96,6 +120,44 @@ pub struct AssetDetailDto {
     pub available: bool,
     pub has_error: bool,
     pub version: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub details: Option<AssetCuratedDetailsDto>,
+}
+
+/// Curated details DTO returned by `get_asset_details` (TASK-3A A7).
+/// Contains normalized metadata, exposure, coordinates, and fixed extraction status code only;
+/// zero filesystem paths and zero JSON dumps.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetDetailsDto {
+    pub asset_id: String,
+    pub name: String,
+    pub format: Option<String>,
+    pub size_bytes: i64,
+    pub modified_at_ms: i64,
+    pub root_name: String,
+    pub available: bool,
+    pub has_error: bool,
+    pub version: i64,
+    pub width: Option<i64>,
+    pub height: Option<i64>,
+    pub orientation: Option<i64>,
+    pub date_taken_ms: Option<i64>,
+    pub date_taken_source: Option<String>,
+    pub tz_offset_min: Option<i64>,
+    pub camera_make: Option<String>,
+    pub camera_model: Option<String>,
+    pub lens_model: Option<String>,
+    pub iso: Option<i64>,
+    pub aperture: Option<f64>,
+    pub shutter_speed: Option<String>,
+    pub focal_length: Option<f64>,
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    pub caption: Option<String>,
+    pub extraction_status: Option<String>,
+    pub error_code: Option<String>,
+    pub is_favorite: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -242,21 +304,107 @@ pub async fn get_asset_impl(
     }
 
     let mut conn = pool.acquire().await.map_err(CatalogueError::Database)?;
-    let detail = get_asset_detail(&mut conn, &AssetId::from(asset_id_str))
+    let detail = get_asset_metadata_details(&mut conn, &AssetId::from(asset_id_str))
+        .await
+        .map_err(IpcError::from)?;
+    if let Some(d) = detail {
+        return Ok(AssetDetailDto {
+            asset_id: d.asset_id,
+            name: d.name,
+            format: d.format,
+            size_bytes: d.size_bytes,
+            modified_at_ms: d.modified_at_ms,
+            root_name: d.root_name,
+            available: d.root_status == RootStatus::Active,
+            has_error: d.asset_status == AssetStatus::Error,
+            version: d.modified_at_ms,
+            details: Some(AssetCuratedDetailsDto {
+                width: d.width,
+                height: d.height,
+                orientation: d.orientation,
+                date_taken_ms: d.date_taken_ms,
+                date_taken_source: d.date_taken_source,
+                tz_offset_min: d.tz_offset_min,
+                camera_make: d.camera_make,
+                camera_model: d.camera_model,
+                lens_model: d.lens_model,
+                iso: d.iso,
+                aperture: d.aperture,
+                shutter_speed: d.shutter_speed,
+                focal_length: d.focal_length,
+                latitude: d.latitude,
+                longitude: d.longitude,
+                caption: d.caption,
+                extraction_status: d.extraction_status,
+                error_code: d.error_code,
+                is_favorite: d.is_favorite,
+            }),
+        });
+    }
+
+    let base = get_asset_detail(&mut conn, &AssetId::from(asset_id_str))
         .await
         .map_err(IpcError::from)?
         .ok_or(CatalogError::NotFound)?;
 
     Ok(AssetDetailDto {
-        asset_id: detail.asset_id,
-        name: detail.name,
-        format: detail.format,
-        size_bytes: detail.size_bytes,
-        modified_at_ms: detail.modified_at_ms,
-        root_name: detail.root_name,
-        available: detail.root_status == RootStatus::Active,
-        has_error: detail.asset_status == AssetStatus::Error,
-        version: detail.modified_at_ms,
+        asset_id: base.asset_id,
+        name: base.name,
+        format: base.format,
+        size_bytes: base.size_bytes,
+        modified_at_ms: base.modified_at_ms,
+        root_name: base.root_name,
+        available: base.root_status == RootStatus::Active,
+        has_error: base.asset_status == AssetStatus::Error,
+        version: base.modified_at_ms,
+        details: None,
+    })
+}
+
+/// Plain async service logic for `get_asset_details` (TASK-3A A7).
+pub async fn get_asset_details_impl(
+    pool: &SqlitePool,
+    asset_id_str: &str,
+) -> Result<AssetDetailsDto, IpcError> {
+    if asset_id_str.trim().is_empty() {
+        return Err(CatalogError::NotFound.into());
+    }
+
+    let mut conn = pool.acquire().await.map_err(CatalogueError::Database)?;
+    let d = get_asset_metadata_details(&mut conn, &AssetId::from(asset_id_str))
+        .await
+        .map_err(IpcError::from)?
+        .ok_or(CatalogError::NotFound)?;
+
+    Ok(AssetDetailsDto {
+        asset_id: d.asset_id,
+        name: d.name,
+        format: d.format,
+        size_bytes: d.size_bytes,
+        modified_at_ms: d.modified_at_ms,
+        root_name: d.root_name,
+        available: d.root_status == RootStatus::Active,
+        has_error: d.asset_status == AssetStatus::Error,
+        version: d.modified_at_ms,
+        width: d.width,
+        height: d.height,
+        orientation: d.orientation,
+        date_taken_ms: d.date_taken_ms,
+        date_taken_source: d.date_taken_source,
+        tz_offset_min: d.tz_offset_min,
+        camera_make: d.camera_make,
+        camera_model: d.camera_model,
+        lens_model: d.lens_model,
+        iso: d.iso,
+        aperture: d.aperture,
+        shutter_speed: d.shutter_speed,
+        focal_length: d.focal_length,
+        latitude: d.latitude,
+        longitude: d.longitude,
+        caption: d.caption,
+        extraction_status: d.extraction_status,
+        error_code: d.error_code,
+        is_favorite: d.is_favorite,
     })
 }
 
@@ -315,6 +463,14 @@ pub async fn get_asset(
     pool: tauri::State<'_, SqlitePool>,
 ) -> Result<AssetDetailDto, IpcError> {
     get_asset_impl(&pool, &asset_id).await
+}
+
+#[tauri::command]
+pub async fn get_asset_details(
+    asset_id: String,
+    pool: tauri::State<'_, SqlitePool>,
+) -> Result<AssetDetailsDto, IpcError> {
+    get_asset_details_impl(&pool, &asset_id).await
 }
 
 #[cfg(test)]
@@ -918,6 +1074,7 @@ mod tests {
             available: true,
             has_error: false,
             version: 12345,
+            details: None,
         };
         let detail_val = serde_json::to_value(&detail).expect("serialize detail");
         assert_eq!(
@@ -1758,5 +1915,96 @@ mod tests {
         .expect("list");
         assert_eq!(cnt, 3);
         assert_eq!(cnt, listed.items.len() as i64);
+    }
+
+    #[tokio::test]
+    async fn get_asset_details_dto_contains_no_path_and_no_dump() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("det_dto.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "My Photos", "active").await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "froot",
+            "f1",
+            "a1",
+            "sunset.jpg",
+            5000,
+            "present",
+            "present",
+        )
+        .await;
+
+        sqlx::query(
+            "UPDATE assets SET latitude = 28.6139, longitude = 77.2090, camera_model = 'CameraPro 1' WHERE id = 'a1';",
+        )
+        .execute(&pool)
+        .await
+        .expect("update asset");
+
+        sqlx::query(
+            "INSERT INTO asset_metadata (
+               asset_id, extraction_status, error_code, metadata_version, extracted_at_ms,
+               source_size_bytes, source_modified_at_ms, source_name, caption, truncated
+             ) VALUES ('a1', 'success', NULL, 1, 6000, 1024, 5000, 'sunset.jpg', 'Golden hour', 0);",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert asset_metadata");
+
+        sqlx::query(
+            "INSERT INTO asset_metadata_dump (asset_id, exif_json, iptc_json, xmp_json)
+             VALUES ('a1', '{\"DUMP_SECRET_KEY\":\"SECRET_DUMP_VALUE\"}', NULL, NULL);",
+        )
+        .execute(&pool)
+        .await
+        .expect("insert dump");
+
+        let details = get_asset_details_impl(&pool, "a1")
+            .await
+            .expect("get_asset_details");
+        let json_str = serde_json::to_string(&details).expect("serialize");
+        assert!(!json_str.contains("/secret/root/path"));
+        assert!(!json_str.contains("DUMP_SECRET_KEY"));
+        assert!(!json_str.contains("SECRET_DUMP_VALUE"));
+        assert!(!json_str.contains("exifJson"));
+        assert_eq!(details.latitude, Some(28.6139));
+        assert_eq!(details.longitude, Some(77.2090));
+        assert_eq!(details.caption.as_deref(), Some("Golden hour"));
+        assert_eq!(details.extraction_status.as_deref(), Some("success"));
+
+        let asset_dto = get_asset_impl(&pool, "a1").await.expect("get_asset");
+        let asset_json = serde_json::to_string(&asset_dto).expect("serialize get_asset");
+        assert!(!asset_json.contains("/secret/root/path"));
+        assert!(!asset_json.contains("DUMP_SECRET_KEY"));
+        assert!(!asset_json.contains("SECRET_DUMP_VALUE"));
+    }
+
+    #[tokio::test]
+    async fn list_assets_dto_has_no_coordinates() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("list_no_gps.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "My Photos", "active").await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f1", "a1", "gps.jpg", 5000, "present", "present",
+        )
+        .await;
+        sqlx::query("UPDATE assets SET latitude = 28.6139, longitude = 77.2090 WHERE id = 'a1';")
+            .execute(&pool)
+            .await
+            .expect("set coords");
+
+        let listed = list_assets_impl(&pool, ListAssetsRequestDto::default())
+            .await
+            .expect("list_assets");
+        let json_str = serde_json::to_string(&listed).expect("serialize");
+        assert!(!json_str.contains("latitude"));
+        assert!(!json_str.contains("longitude"));
+        assert!(!json_str.contains("28.6139"));
+        assert!(!json_str.contains("77.2090"));
     }
 }

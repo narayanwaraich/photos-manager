@@ -144,6 +144,8 @@ runStep(
     "src/lib/frameMeter.test.mjs",
     "src/lib/thumbState.test.mjs",
     "src/lib/tauri/thumbUrl.test.mjs",
+    "src/lib/backgroundText.test.mjs",
+    "src/lib/metadataText.test.mjs",
   ]
 );
 

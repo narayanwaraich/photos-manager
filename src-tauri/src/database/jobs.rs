@@ -136,33 +136,48 @@ pub async fn finalize_job(
     Ok(())
 }
 
-/// Prunes older finished jobs for a root beyond `keep_count` (Decision e: newest 20 per root).
+/// Prunes older finished jobs for a root and specific `job_type` beyond `keep_count`
+/// (TASK-1E keep newest 20 per root; TASK-3A A7 pruning is per job kind).
 ///
 /// Running, cancelling, or queued jobs are NEVER deleted.
-pub async fn prune_finished_jobs(
+pub async fn prune_finished_jobs_for_kind(
     conn: &mut SqliteConnection,
     root_id: &str,
+    job_type: &str,
     keep_count: usize,
 ) -> Result<u64, CatalogueError> {
     let result = sqlx::query(
         "DELETE FROM jobs
          WHERE root_id = ?
+           AND job_type = ?
            AND status IN ('completed', 'cancelled', 'failed')
            AND id NOT IN (
              SELECT id FROM jobs
              WHERE root_id = ?
+               AND job_type = ?
                AND status IN ('completed', 'cancelled', 'failed')
              ORDER BY finished_at_ms DESC, created_at_ms DESC
              LIMIT ?
            );",
     )
     .bind(root_id)
+    .bind(job_type)
     .bind(root_id)
+    .bind(job_type)
     .bind(keep_count as i64)
     .execute(&mut *conn)
     .await?;
 
     Ok(result.rows_affected())
+}
+
+/// Prunes older finished scan jobs for a root beyond `keep_count` (newest 20 per root).
+pub async fn prune_finished_jobs(
+    conn: &mut SqliteConnection,
+    root_id: &str,
+    keep_count: usize,
+) -> Result<u64, CatalogueError> {
+    prune_finished_jobs_for_kind(conn, root_id, "scan", keep_count).await
 }
 
 /// Startup reconciliation: marks all running, cancelling, or queued jobs as failed/interrupted (Decision f).
@@ -189,7 +204,7 @@ pub async fn reconcile_interrupted_jobs(
     Ok(result.rows_affected())
 }
 
-/// Fetches the newest job for a root (Decision j).
+/// Fetches the newest scan job for a root (Decision j).
 /// Note: `error_code` is returned only when status is 'failed'.
 pub async fn get_last_job_for_root(
     conn: &mut SqliteConnection,
@@ -199,6 +214,7 @@ pub async fn get_last_job_for_root(
         "SELECT id, status, error_code, finished_at_ms, payload_json
          FROM jobs
          WHERE root_id = ?
+           AND job_type = 'scan'
          ORDER BY created_at_ms DESC, id DESC
          LIMIT 1;",
     )

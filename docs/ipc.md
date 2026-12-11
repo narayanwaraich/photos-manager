@@ -164,3 +164,24 @@ Tagged discriminated union on the `kind` field:
 - **No background pre-generation job:** Thumbnails are generated only when requested by the grid or viewer; there is still no background pre-generation job.
 - **First view speed:** The first view of a large uncached folder generates visible tiles on demand; subsequent views serve directly from cache.
 - **RAW scope:** Tier 1 RAW uses the embedded JPEG preview only (`NoPreview` fails with `error` + `404` without falling back to full demosaicing).
+
+---
+
+## 7. Background Metadata Ingestion & Details Commands (TASK-3A Theme A)
+
+### Commands
+
+1. **`get_background_work() -> Result<bool, IpcError>`** / **`set_background_work(enabled: bool) -> Result<bool, IpcError>`**
+   - Reads and persists `background_work_enabled` (`app_settings`, default `true`). Turning it off stops any running background task at the next batch boundary.
+2. **`get_background_status() -> Result<BackgroundStatusDto, IpcError>`**
+   - Returns numeric counts only (`{ enabled, running: "none" | "metadata" | "thumbnails", metadata: { done, total }, thumbnails: { done, total, stoppedForSpace }, lastErrorCode? }`). Counts are cached when idle and tracked in memory while running (zero DB recounts during active work).
+   - Updated via throttled (`<= 1/sec`) `"background-status-changed"` events and a visible-only `>= 5 s` fallback poll.
+3. **`start_background_work() -> Result<(), IpcError>`**
+   - Manual wake / "Try again" trigger clearing failed-root skips and `lastErrorCode`.
+4. **`get_asset_details(assetId: string) -> Result<AssetDetailsDto, IpcError>`**
+   - Returns curated normalized metadata, exposure, caption, fixed extraction status (`success | partial | failed | unsupported` + optional fixed `errorCode`), and coordinates (`latitude`/`longitude` only here and on `get_asset` detail DTO; never in `list_assets`, logs, or errors; zero paths, zero raw JSON dumps).
+
+### Honest Limits (Theme A)
+
+- **Triggers:** Metadata runs on startup (after the main window is shown), on a completed scan, and on manual "Try again" (`start_background_work`). A root coming back online is **not** a trigger (it runs at the next scan or startup).
+- **Fallback dates (D58, risk 113):** `dateTakenMs` stores wall-clock time as UTC; when falling back to `file_mtime`, the file modification instant sits in the same column (`dateTakenSource = "file_mtime"`).
