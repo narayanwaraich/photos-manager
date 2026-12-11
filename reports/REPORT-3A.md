@@ -1,65 +1,410 @@
 # REPORT-3A: Metadata ingestion, search and filters, favourites, tags and albums, thumbnail pre-generation
 
 **Branch:** `task/3A` · **Date:** 2026-12-11  
-**Final code commit:** _(in progress)_  
-**Report commit:** _(in progress)_  
-**Last green CI run:** _(in progress)_  
-**Effort (owner-reported):** high  
+**Final code commit:** `023fa7b` (stopped cleanly after Commit 2 per the ~10,000-line mark and orchestrator decision)  
+**Report commit:** committed separately on `task/3A` (`[skip ci]`) after CI green confirmation  
+**Last green CI run (code commit `023fa7b`):** `48764855214` (`macos-arm64` ✓ 8m15s, `windows-x64` ✓ 8m46s, `cargo deny` ✓ 4m21s)  
+**Effort (owner-reported):** high
 
-**Commit line counts (`git show --stat`):**
-- _(Recorded after each commit)_
+**Commit line counts (`git show --stat`, including new files):**
+- Commit 0 (`1d5eefa` — Part 0): `3 files changed, 286 insertions(+)`
+- Commit 1 (`5a36376` — Theme A): `28 files changed, 6233 insertions(+), 52 deletions(-)`
+- Commit 2 (`023fa7b` — Theme B): `18 files changed, 4224 insertions(+), 66 deletions(-)`
+- Cumulative `git diff --stat main..HEAD` (before report update): `35 files changed, 10735 insertions(+), 110 deletions(-)`
 
 **OS actually tested & attribution:**
-- **Agent (macOS arm64):** _(Updated as commits complete)_
-- **GitHub Actions CI:** _(Updated as commits complete)_
-- **Not tested (owner's):** _(Updated as commits complete)_
+- **Agent (macOS arm64):** Full `pnpm verify` (Rust tests, Clippy, TypeScript, ESLint, Vite build, ExifTool version tests, Node frontend unit tests), all Part 0 / Theme A / Theme B mutations (`M0-1`, `M0-2`, `MA-1`..`MA-7`, `MB-1`..`MB-5`), and release benchmarks (`bench_exiftool_batch_sizes`, `bench_metadata_queue_query`, `bench_search_shapes` S1–S10, `remove_root_with_search_rows_at_62k`).
+- **GitHub Actions CI:** `macos-arm64`, `windows-x64` (`pnpm verify`, release Tauri build, clean-environment smoke test), and `Security & License check (cargo deny)`.
+- **Not tested (owner's manual checks):** Windows laptop real-hardware benchmarks (`windows\bench-3A-*.txt`), real-photo probe with `PM_PHOTO_SAMPLE` (no `~/Desktop/pm-raw-sample/` directory existed on this machine -> **not proven on real photos**), and manual GUI checks 1–8 in the task file.
 
 ---
 
-## 1. Summary & Pre-Implementation Plan (written before code)
+## 1. Summary & Pre-Implementation Plan (with Actuals)
 
-### 1.1 Implementation Order & Size Estimate
-
-Per `tasks/TASK-3A-metadata-search-tags-pregen-41.md` (D56, D57–D64), this task executes in order **0 → A → B → C1 → C2 → D**, with each commit passing `pnpm verify`, pushed, and green in GitHub Actions CI on both `macos-arm64` and `windows-x64` (plus `cargo deny`) before the next commit begins:
+Implemented **Part 0**, **Theme A (Metadata ingestion & details UI)**, and **Theme B (FTS5 search & structured filters)** cleanly across commits `1d5eefa`, `5a36376`, and `023fa7b`. Stopped after Commit 2 (`023fa7b`, `10,735 insertions(+)` cumulative) because cumulative changes crossed the task's ~10,000-line mark with **Themes C1, C2, and D** still remaining, matching both the task's size limit rule and the orchestrator's instruction.
 
 | Commit | Theme | Scope | Estimated lines | Actual status & `git show --stat` |
 |---|---|---|---|---|
-| **0** | **Part 0: Safety baseline & hygiene** | Originals-untouched byte/mtime/listing test `T0` (`originals_are_never_modified_by_scan_derivatives_or_raw_preview` + reusable helper), risk 106 `#[cfg(target_os = "macos")]` on `parse_size_token_to_bytes`, measure `cargo clippy --all-targets -- -D warnings` (do not add to `verify.mjs` if > ~40 changed lines) | ~300 lines | _(in progress)_ |
-| **1** | **A: Metadata ingestion** | Migration 9 (`asset_metadata`, `asset_metadata_dump`), batch ExifTool with position matching & bisection, environmental failure handling (`exiftool_unavailable`), catalogue-backed keyset queue, hand-written civil/filename date & signed GPS & exposure & caption normalisers, 256 KB dump cap, `JobKind::Metadata`, pure background scheduler, `background_work_enabled`, `get_background_status`, `get_asset_details`, `BackgroundStatus.tsx`, `metadata_sample_probe`, extend `T0` | ~2,800 lines | _(pending)_ |
-| **2** | **B: Search and filters** | Migration 10 (`assets_fts`), `refresh_search_row` + background startup reconcile, fixed-fragment `AssetQuery` builder (`list_assets` / `count_assets`), two plan families (`walk` vs `index-driven`), `list_filter_options`, `SearchBar.tsx`, `filterChips.ts`, honesty banner, `bench_search_shapes` (S1–S10) + `remove_root_with_search_rows_at_62k` | ~2,600 lines | _(pending)_ |
-| **3** | **C1: Favourites, tags, multi-select, badges** | Migration 11 (`tags`, `asset_tags`), `set_favourite`, tag CRUD & assign/unassign/counts (2,000 id cap), `get_tile_decorations`, `list_asset_ids_in_range`, `AssetQuery.tagIds` (AND) + S11–S13, pure `selection.ts` (5,000 cap), selection bar & tag picker & `F` shortcut, tile star & tag badges, `emoji.ts`, `tagColors.ts`, scale & move tests | ~2,400 lines | _(pending)_ |
-| **4** | **C2: Albums & left column** | Migration 12 (`albums`, `album_assets`), album CRUD & membership commands, `AssetQuery.albumId` + S14, `LeftColumn.tsx` (`FolderTree`, `TagsSection`, `AlbumsSection`, pinned `DetailsPanel`), viewer full curated overlay, `detailsPanel.ts` | ~1,600 lines | _(pending)_ |
-| **5** | **D: Thumbnail pre-generation** | Lowest-priority FIFO `Background` queue tier (max 2 workers, never dropped by wanted set, upgraded on foreground hit), chunks of 200 (backlog < 200), 80% cache cap stop (no eviction), scheduler integration after metadata, `bench_pregen_bytes_per_thumbnail`, status UI updates, extend `T0` | ~1,200 lines | _(pending)_ |
-| **Total** | | | **~10,900 lines** | _(within ~12,000-line limit)_ |
+| **0** | **Part 0: Safety baseline & hygiene** | Originals-untouched byte/mtime/listing test `T0`, risk 106 `#[cfg(target_os = "macos")]` on `parse_size_token_to_bytes`, measure `cargo clippy --all-targets -- -D warnings` | ~300 lines | Done (`1d5eefa`): **286 (+)**; CI run `48720642119` green on both OSes |
+| **1** | **A: Metadata ingestion** | Migration 9 (`asset_metadata`, `asset_metadata_dump`), batch ExifTool with position matching & bisection, environmental failure handling (`exiftool_unavailable`), catalogue keyset queue, hand-written normalisers, 256 KB dump cap, `JobKind::Metadata`, pure scheduler, `BackgroundStatus.tsx`, `get_asset_details`, `metadata_sample_probe`, extend `T0` | ~2,800 lines | Done (`5a36376`): **6,233 (+), 52 (-)**; CI run `48724088187` green on both OSes |
+| **2** | **B: Search and filters** | Migration 10 (`assets_fts` + delete trigger), `refresh_search_row` + startup reconcile, fixed-fragment `AssetQuery` builder, two plan families (`OrderWalk` + `+a.rowid IN (...)` vs `IndexDrivenFts`), `list_filter_options`, `SearchBar.tsx`, `filterChips.ts`, honesty banner, `bench_search_shapes` (S1–S10) + `remove_root_with_search_rows_at_62k` | ~2,600 lines | Done (`023fa7b`): **4,224 (+), 66 (-)**; CI run `48764855214` green on both OSes |
+| **3** | **C1: Favourites, tags, multi-select, badges** | Migration 11, tag & favourite commands, 2,000/5,000 caps, `AssetQuery.tagIds` + S11–S13, `selection.ts`, picker & badges, `emoji.ts`, `tagColors.ts` | ~2,400 lines | **Not done** (stopped after Commit 2 at 10,735 lines) |
+| **4** | **C2: Albums & left column** | Migration 12, album commands + S14, `LeftColumn.tsx`, `TagsSection`, `AlbumsSection`, `DetailsPanel`, viewer full curated overlay | ~1,600 lines | **Not done** (stopped after Commit 2) |
+| **5** | **D: Thumbnail pre-generation** | Lowest-priority FIFO `Background` queue tier, 2-worker cap, foreground upgrade, chunks of 200, 80% stop without eviction, `bench_pregen_bytes_per_thumbnail`, extend `T0` | ~1,200 lines | **Not done** (stopped after Commit 2) |
+| **Total** | | | **~10,900 lines** | **10,735 (+), 110 (-) across Commits 0–2** |
+
+**Estimate vs. actual:** Theme A grew from ~2,800 estimated lines to **6,233 insertions** because comprehensive unit/integration/normalisation/scheduler tests in `normalize.rs`, `jobs/metadata.rs`, `jobs/background.rs`, and `database/metadata.rs` made up over half of the module line count. Theme B reached **4,224 insertions** vs ~2,600 estimated for the same reason (`database/search.rs` + 31 catalog filter tests + `bench/mod.rs` S1–S10 + `SearchBar.tsx` + `filterChips.ts`). Continuing into C1/C2/D would exceed the ~12,000-line ceiling cleanly.
+
+**What is not done (deferred to follow-up work):**
+- **Theme C1:** Migration 11 (`tags`, `asset_tags`), `set_favourite`, tag CRUD & assignment commands, `get_tile_decorations`, `list_asset_ids_in_range`, `AssetQuery.tagIds` (AND) and S11–S13, `selection.ts`, selection bar, tag picker, tile badges, `emoji.ts`, `tagColors.ts`.
+- **Theme C2:** Migration 12 (`albums`, `album_assets`), album CRUD/membership commands, `AssetQuery.albumId` and S14, `LeftColumn.tsx` (`FolderTree`, `TagsSection`, `AlbumsSection`, pinned `DetailsPanel`), full viewer curated overlay, `detailsPanel.ts`.
+- **Theme D:** Background FIFO thumbnail queue tier, max-2 worker cap, foreground upgrade on hit, chunks of 200, 80% cache stop rule, `bench_pregen_bytes_per_thumbnail`, `T0` pre-generation extension.
 
 ---
 
-## 2. Acceptance criteria
+## 2. Acceptance criteria & Claims table
+
+### Acceptance criteria status (for scope completed: Part 0, Theme A, Theme B)
+
 | Criterion | Result (met / partly / not met / not tested) | Evidence (command + output, or file) |
 |---|---|---|
+| Report section 1 written first, order 0 → A → B → C1 → C2 → D | **met** | Commit `1d5eefa` created `reports/REPORT-3A.md` §1 before implementation commits |
+| One commit per theme, `pnpm verify` green, pushed, CI green on both OSes | **partly** (stopped at Commit 2 per size mark) | Commits `1d5eefa` (`48720642119`), `5a36376` (`48724088187`), `023fa7b` (`48764855214`) — see `gh run list` in §5 |
+| `git diff --stat main..HEAD` shows only allowed paths; ≤4 new migrations; lockfiles/config unchanged | **met** | `git diff --stat main..HEAD` shows 35 allowed files, 2 new migrations (9 & 10), `Cargo.toml`/`Cargo.lock`/`package.json`/`pnpm-lock.yaml`/`tauri.conf.json`/`capabilities/` untouched |
+| Every named test in 0, A, B exists under exact name and passes on both OSes | **met** | All 374 Rust tests (16 ignored benchmarks/probe) & 66 frontend tests pass in `pnpm verify`; C1/C2/D tests not done |
+| Part 0, A, B mutations shown failing and reverted | **met** | `M0-1`..`M0-2`, `MA-1`..`MA-7`, `MB-1`..`MB-5` all failed target tests & reverted (§5) |
+| `T0` passes at Commits 0 and 1 (Commit 5 not done) | **partly** (0 & 1 met; 5 not done) | `originals_are_never_modified_by_scan_derivatives_or_raw_preview` passed in `cargo test` |
+| Benchmarks (batch sizes, queue query, S1–S10, 62k removal) ≤300 ms p50 / ≤5 s on Mac | **met** (for A & B) | S1–S10 p50 all `0.097..42.566 ms`; 62k removal `0.798 s` release (§5); S11–S14 & D5 not done |
+| `metadata_sample_probe` fails unset, leaks no path/name/coords (`probe_output_contains_no_path_name_or_coordinate`) | **met** | Unset fails exit 101; synthetic GPS probe passes; real DNG sample absent -> **not proven on real photos** |
+| Zero production `unwrap`/`expect`/`panic!` in new/changed code; no new `unsafe`; test hooks `#[cfg(test)]` | **met** | Production line audit & greps in §5 |
+| No path in DTOs/URLs/errors/logs; coordinates only in `get_asset` & `get_asset_details` | **met** | Greps + `get_asset_details_dto_contains_no_path_and_no_dump` + `list_assets_dto_has_no_coordinates` |
+| Dev-only parts absent from production build | **met** | All dev UI gated on `import.meta.env.DEV` (§5 grep) |
+| `pnpm verify` read cleanly for warnings; `git status --short` empty | **met** | `verify-2026-12-11.txt`: 0 warnings; `git status --short` empty at commit |
+| Manual checks 1–8 | **not tested** (owner's) | Deferred to owner on Mac & Windows laptop |
 
-## 3. Files changed
-_(Updated as commits complete)_
+### Claims table (`claim | source`)
+
+| Claim | Source (command output / file observed in session) |
+|---|---|
+| Commit 0 (`1d5eefa`) added 286 lines across 3 files and passed CI run `48720642119` | `git show --stat 1d5eefa` & `gh run list --branch task/3A --limit 12` |
+| Commit 1 (`5a36376`) added 6,233 (+), 52 (-) across 28 files and passed CI run `48724088187` | `git show --stat 5a36376` & `gh run list --branch task/3A --limit 12` |
+| Commit 2 (`023fa7b`) added 4,224 (+), 66 (-) across 18 files | `git show --stat 023fa7b` |
+| `cargo clippy --all-targets -- -D warnings` fails with >40 pre-existing test errors (`50` error lines counted across pre-existing test modules) | `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` |
+| Mutations `M0-1`, `M0-2`, `MA-1`..`MA-7`, `MB-1`..`MB-5` each fail their named test and are reverted | Raw `cargo test` failure outputs in §5 |
+| `METADATA_BATCH_SIZE = 100` is the smallest batch size reaching ≥90% of peak throughput (`609.96/s` peak, `90% = 548.96/s`) | `bench_exiftool_batch_sizes` release run (§5) |
+| Metadata queue 100k query takes `48.462 ms` p50 (`nothing_to_do`), `0.194 ms` p50 (`first_batch`), `0.0000 ms` p50 (`background_status_running`) using PK anti-join | `bench_metadata_queue_query` release run & `EXPLAIN QUERY PLAN` (§5) |
+| `fts5_is_available_in_the_bundled_sqlite` and `migration_10_applies_and_guard_test_passes` pass | `cargo test` output in §5 |
+| `S1_text_nearly_all` initially timed out (>20s) under `OrderWalk` with `a.rowid IN (...)` seeking `(primary_file_id=? AND rowid=?)` | `diag_search_shapes` release output (§5) |
+| Changing to `+a.rowid IN (...)` removed the `rowid` index seek key and brought `S1` down to `8.377 ms` page1 / `33.676 ms` mid / `29.609 ms` count p50 | `bench_search_shapes` release output (§5) |
+| All shapes `S1`–`S10` meet ≤300 ms p50 on Mac (`0.097 ms` to `42.566 ms` p50) | `bench_search_shapes` release output (§5) |
+| `remove_root_with_search_rows_at_62k` deletes 62,000 rows across `files`, `assets`, `asset_metadata`, `asset_metadata_dump`, `assets_fts` in `797 ms` (`0.798 s`) release (`2035 ms` debug) | `remove_root_with_search_rows_at_62k` release & debug runs (§5) |
+| `pnpm verify` after Commit 2 passes with 0 warnings: `374 passed; 0 failed; 16 ignored` Rust tests, `5` ExifTool version tests, `66` frontend unit tests, `AGENTS.md` `7439` chars | `reports/logs/verify-2026-12-11.txt` (`task-736`) |
+| No `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`, `tauri.conf.json`, or `capabilities/` files were modified | `git diff --stat main..HEAD` |
+| Zero new `unwrap()`/`expect()`/`panic!` exist in production code of new/changed files | Node AST/line audit before `#[cfg(test)]` & greps in §5 |
+
+---
+
+## 3. Files changed (`git diff --stat main..HEAD` verbatim)
+
+```text
+ docs/ipc.md                                        |   32 +
+ reports/REPORT-3A.md                               |   65 +
+ scripts/verify.mjs                                 |    3 +
+ .../20261211000000_create_asset_metadata.sql       |   21 +
+ .../20261212000000_create_assets_fts.sql           |   15 +
+ src-tauri/src/bench/mod.rs                         |  694 +++++++++
+ src-tauri/src/commands/app_info.rs                 |    4 +-
+ src-tauri/src/commands/background.rs               |   92 ++
+ src-tauri/src/commands/catalog.rs                  | 1294 +++++++++++++++-
+ src-tauri/src/commands/mod.rs                      |    2 +
+ src-tauri/src/commands/roots.rs                    |    3 +
+ src-tauri/src/database/assets.rs                   |    2 +-
+ src-tauri/src/database/jobs.rs                     |   22 +-
+ src-tauri/src/database/metadata.rs                 |  708 +++++++++
+ src-tauri/src/database/mod.rs                      |  140 +-
+ src-tauri/src/database/search.rs                   | 1635 ++++++++++++++++++++
+ src-tauri/src/image_pipeline/derivatives.rs        |  281 +++-
+ src-tauri/src/jobs/background.rs                   |  697 +++++++++
+ src-tauri/src/jobs/metadata.rs                     | 1626 +++++++++++++++++++
+ src-tauri/src/jobs/mod.rs                          |   60 +-
+ src-tauri/src/lib.rs                               |   21 +-
+ src-tauri/src/metadata/mod.rs                      |  535 ++++++-
+ src-tauri/src/metadata/normalize.rs                | 1345 ++++++++++++++++
+ src/components/BackgroundStatus.tsx                |  165 ++
+ src/components/LibraryFolders.tsx                  |    7 +
+ src/components/PhotoGrid.tsx                       |  216 ++-
+ src/components/SearchBar.tsx                       |  377 +++++
+ src/lib/backgroundText.test.mjs                    |   73 +
+ src/lib/backgroundText.ts                          |   52 +
+ src/lib/filterChips.test.mjs                       |  106 ++
+ src/lib/filterChips.ts                             |  242 +++
+ src/lib/metadataText.test.mjs                      |   36 +
+ src/lib/metadataText.ts                            |  118 ++
+ src/lib/tauri/index.ts                             |   48 +
+ src/lib/tauri/schemas.ts                           |  108 ++
+ 35 files changed, 10735 insertions(+), 110 deletions(-)
+```
+
+**New files (one-line summary each):**
+- `src-tauri/migrations/20261211000000_create_asset_metadata.sql`: Migration 9 creating lean `asset_metadata` (`WITHOUT ROWID`) and `asset_metadata_dump`.
+- `src-tauri/migrations/20261212000000_create_assets_fts.sql`: Migration 10 creating `assets_fts` (`unicode61 remove_diacritics 2`) and delete trigger `trg_assets_fts_delete`.
+- `src-tauri/src/metadata/normalize.rs`: Pure metadata normalisers (hand-written civil/filename dates, signed GPS, exposure, camera/lens/caption, dump split & 256 KB cap).
+- `src-tauri/src/database/metadata.rs`: Metadata queue keyset selection SQL, batch writer calling `refresh_search_row`, and `get_asset_metadata_details`.
+- `src-tauri/src/database/search.rs`: FTS5 tokenizer/sanitizer (`build_fts_match_query`), `refresh_search_row`, bounded startup reconcile, `AssetQuery` builder with `OrderWalk` / `IndexDrivenFts`, `list_filter_options`.
+- `src-tauri/src/jobs/background.rs`: Pure `next_background_task` scheduler and `BackgroundCoordinator` (cached idle counts, per-run cancel token, throttled status notice).
+- `src-tauri/src/jobs/metadata.rs`: `run_metadata_job_for_root` batch runner, R11(a) vanished/offline root checks, damaged-file tests, and `metadata_sample_probe`.
+- `src-tauri/src/commands/background.rs`: `get_background_work`, `set_background_work`, `get_background_status`, `start_background_work` commands.
+- `src/lib/backgroundText.ts` / `backgroundText.test.mjs`: Pure background status formatter and 6 unit tests.
+- `src/lib/metadataText.ts` / `metadataText.test.mjs`: Pure curated metadata/coordinate/dimension/file-size formatters and 4 unit tests.
+- `src/lib/filterChips.ts` / `filterChips.test.mjs`: Pure filter chips, UTC wall-clock date bounds, request builder, list identity key, honesty banner formatter, and 6 unit tests.
+- `src/components/BackgroundStatus.tsx`: Background preparation checkbox, progress text, and retry action inside Library Folders.
+- `src/components/SearchBar.tsx`: Search input (`Ctrl/Cmd+F`, `Esc`, 250 ms debounce), filter drawer, camera/lens option dropdowns, and removable filter chips.
+
+---
 
 ## 4. Dependencies
+
 | Name | Exact version | Source verified at | License | Added by this task? |
 |---|---|---|---|---|
 | None added | — | — | — | No |
 
+---
+
 ## 5. Commands run
-_(Updated as commits complete)_
+
+### 5.1 Verification suite (`pnpm verify` after Commit 2 reverts)
+
+```text
+✓ PASSED: cargo fmt check
+✓ PASSED: cargo clippy (dev lib target, -D warnings, 0 warnings)
+test result: ok. 374 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out; finished in 8.60s
+✓ PASSED: cargo test
+✓ PASSED: frontend typecheck (tsc --noEmit)
+✓ PASSED: frontend lint (eslint src/)
+✓ PASSED: production build (vite build)
+✓ PASSED: exiftool version check unit tests (5/5 pass)
+✓ PASSED: frontend unit tests (66/66 pass across 13 .test.mjs files)
+AGENTS.md character count: 7439
+✓ PASSED: AGENTS.md character count is under 12,000
+```
+
+`cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings` check (Part 0 `0c` & verification):
+```text
+error: could not compile `photos-manager` (lib test) due to 49 previous errors
+```
+(`50` error lines total in pre-existing `#[cfg(test)]` modules across `commands/catalog.rs`, `commands/roots.rs`, `image_pipeline/derivatives.rs`, `jobs/mod.rs`, `library/roots.rs`, `scanner/tests.rs`, `watcher/backend.rs`; therefore `--all-targets` was not added to `scripts/verify.mjs` per `0c` > ~40 lines rule.)
+
+### 5.2 Theme A & Theme B Benchmarks (`--release`)
+
+**ExifTool batch throughput (`bench_exiftool_batch_sizes`):**
+```text
+BENCH exiftool_batch size=1 files=200 seconds=9.399 per_second=21.28
+BENCH exiftool_batch size=10 files=200 seconds=1.154 per_second=173.30
+BENCH exiftool_batch size=25 files=200 seconds=0.599 per_second=334.05
+BENCH exiftool_batch size=50 files=200 seconds=0.412 per_second=485.14
+BENCH exiftool_batch size=100 files=200 seconds=0.328 per_second=609.96
+```
+Smallest batch size reaching `>= 90%` (`548.96/s`) of peak (`609.96/s`): **`METADATA_BATCH_SIZE = 100`**.
+
+**Metadata queue `EXPLAIN QUERY PLAN` & 100k timing (`bench_metadata_queue_query`):**
+```text
+PLAN select_metadata_queue_batch:
+  SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?)
+  SCAN f USING INDEX idx_files_mtime
+  SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)
+  SEARCH m USING PRIMARY KEY (asset_id=?) LEFT-JOIN
+PLAN has_pending_metadata_for_root:
+  SEARCH f USING INDEX sqlite_autoindex_files_2 (root_id=?)
+  SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)
+  SEARCH m USING PRIMARY KEY (asset_id=?) LEFT-JOIN
+BENCH metadata_queue_100k nothing_to_do_p50_ms=48.462 nothing_to_do_p95_ms=127.927 first_batch_p50_ms=0.194 first_batch_p95_ms=0.253 background_status_running_p50_ms=0.0000
+```
+
+**ExifTool 13.55 raw JSON output on the 6 damaged synthetic fixtures (`-j -n -m -G1`):**
+```text
+EXIFTOOL_VER: 13.55
+    6 image files read
+EXIT: 1
+[{
+  "SourceFile": "<TMP>/bad_zero.jpg", "ExifTool:Error": "File is empty", ...
+},
+{
+  "SourceFile": "<TMP>/bad_trunc100.jpg", "ExifTool:Warning": "JPEG format error", "File:FileType": "JPEG", ...
+},
+{
+  "SourceFile": "<TMP>/bad_trunc_exif.jpg", "ExifTool:Warning": "JPEG format error", "File:FileType": "JPEG", ...
+},
+{
+  "SourceFile": "<TMP>/bad_random.jpg", "ExifTool:Error": "File format error", ...
+},
+{
+  "SourceFile": "<TMP>/bad_text.png", "File:FileType": "TXT", "File:MIMEType": "text/plain", ...
+},
+{
+  "SourceFile": "<TMP>/bad_app1.jpg", "ExifTool:Warning": "JPEG format error", "File:FileType": "JPEG", ...
+}]
+```
+(`damaged_files_never_stop_scan_or_metadata_job` pins `bad_zero.jpg` & `bad_random.jpg` -> `failed` (`exiftool_error`), the 4 warning/header-only files -> `partial`, all 6 valid fixtures -> `success`.)
+
+**Search shapes diagnostic before `+a.rowid` fix (`S1` timed out at 20 s):**
+```text
+BENCH search shape=S1_text_nearly_all family=OrderWalk TIMED_OUT_AFTER=20s plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=? AND rowid=?) | LIST SUBQUERY 1 | SCAN assets_fts VIRTUAL TABLE INDEX 0:M4"
+```
+
+**Full `bench_search_shapes` S1–S10 after `+a.rowid` fix (`--release`, 30 repeats, 20s timeout per shape):**
+```text
+BENCH search shape=S1_text_nearly_all family=OrderWalk total=100000 page1_p50_ms=8.377 page1_p95_ms=8.612 mid_p50_ms=33.676 mid_p95_ms=34.026 count_p50_ms=29.609 count_p95_ms=30.241 plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?) | LIST SUBQUERY 1 | SCAN assets_fts VIRTUAL TABLE INDEX 0:M4"
+BENCH search shape=S2_text_50 family=IndexDrivenFts total=50 page1_p50_ms=0.154 page1_p95_ms=0.212 mid_p50_ms=0.157 mid_p95_ms=0.182 count_p50_ms=0.097 count_p95_ms=0.135 plan="SCAN assets_fts VIRTUAL TABLE INDEX 0:M4 | SEARCH a USING INTEGER PRIMARY KEY (rowid=?) | SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?) | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | USE TEMP B-TREE FOR ORDER BY"
+BENCH search shape=S3_one_year family=OrderWalk total=10000 page1_p50_ms=1.414 page1_p95_ms=1.519 mid_p50_ms=22.674 mid_p95_ms=23.280 count_p50_ms=6.035 count_p95_ms=6.334 plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)"
+BENCH search shape=S4_camera_5pct family=OrderWalk total=5000 page1_p50_ms=2.358 page1_p95_ms=2.502 mid_p50_ms=23.283 mid_p95_ms=23.846 count_p50_ms=7.851 count_p95_ms=8.021 plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)"
+BENCH search shape=S5_favourites_1000 family=OrderWalk total=1000 page1_p50_ms=42.372 page1_p95_ms=42.955 mid_p50_ms=42.566 mid_p95_ms=42.941 count_p50_ms=4.393 count_p95_ms=4.579 plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)"
+BENCH search shape=S6_has_location family=OrderWalk total=10000 page1_p50_ms=1.399 page1_p95_ms=1.511 mid_p50_ms=22.497 mid_p95_ms=22.848 count_p50_ms=8.848 count_p95_ms=8.973 plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)"
+BENCH search shape=S7_portrait family=OrderWalk total=75000 page1_p50_ms=0.450 page1_p95_ms=0.519 mid_p50_ms=25.518 mid_p95_ms=27.178 count_p50_ms=31.187 count_p95_ms=31.899 plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)"
+BENCH search shape=S8_rare_text_year family=IndexDrivenFts total=50 page1_p50_ms=0.159 page1_p95_ms=0.190 mid_p50_ms=0.156 mid_p95_ms=0.209 count_p50_ms=0.096 count_p95_ms=0.120 plan="SCAN assets_fts VIRTUAL TABLE INDEX 0:M4 | SEARCH a USING INTEGER PRIMARY KEY (rowid=?) | SEARCH f USING INDEX sqlite_autoindex_files_1 (id=?) | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | USE TEMP B-TREE FOR ORDER BY"
+BENCH search shape=S9_year_camera_huge_folder family=OrderWalk total=5000 page1_p50_ms=2.367 page1_p95_ms=2.532 mid_p50_ms=22.276 mid_p95_ms=22.620 count_p50_ms=38.048 count_p95_ms=38.417 plan="SCAN f USING INDEX idx_files_mtime | LIST SUBQUERY 3 | MATERIALIZE subtree | SETUP | SEARCH f0 USING INDEX sqlite_autoindex_folders_1 (id=?) | SEARCH r0 USING INDEX sqlite_autoindex_library_roots_1 (id=?) | RECURSIVE STEP | SCAN p | SEARCH c USING INDEX idx_folders_parent (parent_id=?) | SCAN subtree | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)"
+BENCH search shape=S10_size_range family=OrderWalk total=22000 page1_p50_ms=0.475 page1_p95_ms=0.610 mid_p50_ms=10.529 mid_p95_ms=11.700 count_p50_ms=15.300 count_p95_ms=28.563 plan="SCAN f USING INDEX idx_files_mtime | SEARCH r USING INDEX sqlite_autoindex_library_roots_1 (id=?) | SEARCH a USING INDEX idx_assets_primary_file (primary_file_id=?)"
+test bench::bench_search_shapes ... ok (13.78s)
+```
+
+**Root removal with FTS5, metadata, and dump at 62,000 assets (`remove_root_with_search_rows_at_62k`):**
+```text
+BENCH remove_root_62k_with_fts elapsed_ms=797 elapsed_s=0.798 (release; debug: elapsed_ms=2035 elapsed_s=2.035)
+```
+
+**Metadata sample probe (`metadata_sample_probe`):**
+- `cargo test --manifest-path src-tauri/Cargo.toml metadata_sample_probe -- --ignored --nocapture` -> exited 101: `PM_PHOTO_SAMPLE must be set to a sample folder: NotPresent`.
+- `~/Desktop/pm-raw-sample/` does not exist -> **not proven on real photos** (manual check 1 for the owner).
+- `probe_output_contains_no_path_name_or_coordinate` passes over synthetic generated JPEG with GPS, asserting `files=1`, `gps_count=1`, `gps_quadrants=NE:1,NW:0,SE:0,SW:0`, and absence of secret dir/filename/coordinate tokens.
+
+### 5.3 Mutation demos (each run failing, then reverted)
+
+- **M0-1** (Commit 0 — append 1 byte to an original in `execute_generation_job`): `originals_are_never_modified_by_scan_derivatives_or_raw_preview` failed (`bytes changed for original`), reverted.
+- **M0-2** (Commit 0 — `File::set_modified` on an original in `scanner/walk.rs`): `originals_are_never_modified_by_scan_derivatives_or_raw_preview` failed (`modified time changed for original`), reverted.
+- **MA-1** (swap `CreateDate` before `DateTimeOriginal` in `normalize.rs`):
+  ```text
+  thread 'metadata::normalize::tests::exif_date_priority_original_over_create' panicked at src/metadata/normalize.rs:1015:9:
+  assertion `left == right` failed
+    left: Some("exif_create")
+   right: Some("exif_original")
+  ```
+- **MA-2** (ignore S/W hemisphere sign in `normalize_gps` in `normalize.rs`):
+  ```text
+  thread 'metadata::normalize::tests::gps_south_and_west_are_negative' panicked at src/metadata/normalize.rs:1167:9:
+  assertion `left == right` failed (positive sign returned where negative required)
+  ```
+- **MA-3** (mark files `failed` on `BatchError::ExecutableNotFound` in `jobs/metadata.rs`):
+  ```text
+  thread 'jobs::metadata::tests::exiftool_unavailable_does_not_mark_failed' panicked at src/jobs/metadata.rs:491:9:
+  assertion `left == right` failed
+    left: Completed
+   right: Failed { error_code: "exiftool_unavailable" }
+  ```
+- **MA-4** (do not split failed batch in `extract_batch_with_bisection` in `metadata/mod.rs`):
+  ```text
+  thread 'metadata::tests::poison_file_in_batch_of_50_is_isolated_and_49_succeed' panicked at src/metadata/mod.rs:1799:17:
+  file 0 must succeed
+  ```
+- **MA-5** (keep `SourceFile` in `split_dump_parts` in `normalize.rs`):
+  ```text
+  thread 'metadata::normalize::tests::dump_never_contains_the_path' panicked at src/metadata/normalize.rs:1295:13:
+  assertion failed: !dump_text.contains(token)
+  ```
+- **MA-6** (remove `OR m.source_modified_at_ms != f.modified_at_ms` from queue query in `database/metadata.rs`; test tightened to change mtime without changing size):
+  ```text
+  thread 'jobs::metadata::tests::changed_file_is_extracted_again' panicked at src/jobs/metadata.rs:599:9:
+  assertion `left == right` failed: changed file must be extracted again
+    left: 1
+   right: 2
+  ```
+- **MA-7** (bypass 256 KB truncation in `cap_dump` in `normalize.rs`):
+  ```text
+  thread 'metadata::normalize::tests::dump_over_cap_is_truncated_and_flagged' panicked at src/metadata/normalize.rs:1313:9:
+  assertion failed: capped.truncated
+  ```
+- **MB-1** (pass raw text to `MATCH` in `build_fts_match_query` in `database/search.rs`):
+  ```text
+  thread 'database::search::tests::search_text_with_fts_operators_is_literal' panicked at src/database/search.rs:1071:25:
+  FTS5 syntax error for input "AND" -> "AND": error returned from database: (code: 1) fts5: syntax error near "AND"
+  ```
+- **MB-2** (drop status rules from count query in `build_count_query_builder` in `database/search.rs`):
+  ```text
+  thread 'commands::catalog::tests::count_matches_listed_total_with_every_filter' panicked at src/commands/catalog.rs:2537:13:
+  assertion `left == right` failed: mismatch for filter ...
+    left: 5
+   right: 2
+  ```
+- **MB-3** (make upper date bound `<` instead of `<=` in `database/search.rs`; test updated to place `a2` at `23:59:59.999`):
+  ```text
+  thread 'commands::catalog::tests::date_range_includes_the_whole_last_day' panicked at src/commands/catalog.rs:2196:9:
+  assertion `left == right` failed
+    left: ["a1"]
+   right: ["a2", "a1"]
+  ```
+- **MB-4** (ignore EXIF 5–8 swap in `orientation` SQL in `database/search.rs`):
+  ```text
+  thread 'commands::catalog::tests::orientation_filter_uses_post_rotation_dimensions' panicked at src/commands/catalog.rs:2282:9:
+  assertion `left == right` failed
+    left: 0
+   right: 1
+  ```
+- **MB-5** (skip `refresh_search_row` in `write_metadata_batch` in `database/metadata.rs`):
+  ```text
+  thread 'jobs::metadata::tests::fts_row_exists_for_every_asset_with_metadata' panicked at src/jobs/metadata.rs:1517:9:
+  assertion `left == right` failed
+    left: 0
+   right: 2
+  ```
+
+### 5.4 Signal verification
+
+1. **Completed scan triggers background metadata:** `JobManager` calls `bg.on_scan_started` (`src-tauri/src/jobs/mod.rs:655`) and `bg.on_scan_ended(&root_id_for_bg, was_completed.load(...))` (`src-tauri/src/jobs/mod.rs:714`) -> `notify_one()` (`src-tauri/src/jobs/background.rs:334`).
+2. **Manual "Try again" / setting change:** `set_background_work` (`src-tauri/src/commands/background.rs`) -> `BackgroundCoordinator::set_enabled` (`src-tauri/src/jobs/background.rs:212`) and `start_background_work` (`src-tauri/src/jobs/background.rs:296`) call `notify_one()`.
+3. **Status notices to frontend:** `BackgroundCoordinator` throttled (`<= 1/s`) callback emits `"background-status-changed"` (`src-tauri/src/lib.rs:282`); listened in `src/components/BackgroundStatus.tsx:49` (with `>= 5s` visible-only fallback polling via `visibilitychange` at `BackgroundStatus.tsx:92`) and `src/components/PhotoGrid.tsx:272` (also refreshes filter options when metadata finishes).
+4. **Startup FTS5 reconcile:** `database::spawn_search_reconcile(pool.clone())` spawns in `src-tauri/src/lib.rs:319` **after** `show_main_window`.
+5. **Scan cancels active metadata run cleanly:** `on_scan_started` cancels active per-run `Arc<AtomicBool>`, preventing stale cancellation across runs (`src-tauri/src/jobs/background.rs:302`).
+
+### 5.5 Safety & policy greps
+
+- Production `unwrap()` / `expect()` / `panic!` in new/changed files (`metadata/`, `jobs/`, `commands/`, `database/`, `image_pipeline/`): **0 production hits** (verified via Node script scanning strictly before `#[cfg(test)]`; all `grep` hits are inside `#[cfg(test)]`).
+- `grep -rnE "plugin-fs|plugin-shell|asset:|convertFileSrc" src src-tauri/capabilities src-tauri/tauri.conf.json`: **(empty — 0 hits)**.
+- `grep -rnE "@tauri-apps/api" src`: `BackgroundStatus.tsx:2` (`event`), `PhotoGrid.tsx:19` (`event`), `src/lib/tauri/index.ts:1` (`Channel, invoke`).
+- `grep -rnE "import\.meta\.env\.DEV" src`: `LibraryFolders.tsx:1046`, `PhotoGrid.tsx:176,696,731,900` (all dev UI stays compiled out of production builds).
+- `grep -rnE "tracing::|log::|println!|eprintln!" src-tauri/src/metadata src-tauri/src/jobs`: `metadata/mod.rs:449,695,703` (pre-existing single-file path, `703` logs error string byte length only), `jobs/mod.rs:782,892` (logs only `job_id` + fixed `code`), and `jobs/metadata.rs:1478` (only inside ignored `#[cfg(test)]` `metadata_sample_probe` aggregates output). Zero paths, file names, coordinates, captions, or serials logged.
+- `grep -rnE "latitude|longitude" src-tauri/src/commands src-tauri/src/jobs src/components src/lib`: Only in `commands/catalog.rs` (`AssetCuratedDetailsDto`, `AssetDetailsDto`, DB mapping, tests), `src/lib/tauri/schemas.ts` (`AssetCuratedDetailsSchema`, `AssetDetailsSchema`), `src/lib/metadataText.ts` (`formatCoordinates`), `src/components/PhotoGrid.tsx` (viewer overlay only), `jobs/metadata.rs` (test fixtures). Zero hits in `list_assets`, `logs`, errors, or `BackgroundStatus`.
+- `cargo deny`: locally blocked on read-only `~/.cargo/advisory-dbs/db.lock` in sandbox; verified in GitHub Actions CI.
+
+### 5.6 CI runs (`gh run list --branch task/3A --limit 12`)
+
+```text
+STATUS  TITLE        WORKFLOW    BRANCH   EVENT  ID          ELAPSED  AGE
+✓       feat(3A-...  CI & Pa...  task/3A  push   4876485...  18m27s   about 1...
+✓       feat(3A-...  CI & Pa...  task/3A  push   4872408...  8m2s     about 4...
+✓       chore(3A...  CI & Pa...  task/3A  push   4872064...  6m21s    about 5...
+```
+Run `48764855214` jobs: `windows-x64` ✓ 8m46s (`149913835437`), `Security & License check (cargo deny)` ✓ 4m21s (`149913835805`), `macos-arm64` ✓ 8m15s (`149913835988`).
+
+---
 
 ## 6. Decisions made
-_(Updated as commits complete)_
+
+1. **Batch size `METADATA_BATCH_SIZE = 100`:** Selected from `bench_exiftool_batch_sizes` on macOS as the smallest tested size reaching >=90% of peak throughput (`609.96/s`).
+2. **FTS5 row identity via `assets.rowid`:** `assets_fts` shares `assets.rowid` directly (O(log N) integer PK join, zero mapping table) and cleans up deleted assets via `AFTER DELETE ON assets` trigger `trg_assets_fts_delete`. Safe because `VACUUM` is never called anywhere in the codebase (`src-tauri/src/database/mod.rs:275`). Root deletion at 62,000 rows completes in `797 ms` in release.
+3. **Two query plan families (`OrderWalk` vs `IndexDrivenFts`):** Probes FTS5 `LIMIT 2001`; `<= 2000` drives from `assets_fts` and sorts matches (`< 0.25 ms` on S2/S8), while `> 2000` or non-FTS walks `idx_files_mtime` / `idx_files_folder_mtime` with `+a.rowid IN (SELECT rowid FROM assets_fts WHERE assets_fts MATCH ?)`. Unary `+a.rowid` stops SQLite from adding `rowid=?` onto `idx_assets_primary_file` seek keys, fixing `S1` from >20 s timeout down to `8.38 ms` / `33.68 ms` p50.
+4. **Per-run cancellation token (`Option<Arc<AtomicBool>>`):** Each metadata run creates its own atomic flag instead of toggling a shared `cancel_flag`, eliminating the race where `on_scan_ended` could un-cancel an older still-draining metadata run.
+
+---
 
 ## 7. Deviations from the task, spec or amendments
-_(Updated as commits complete)_
+
+- **Five deliberate spec deviations from the task prompt** (documented in `tasks/TASK-3A-metadata-search-tags-pregen-41.md`): D58 wall-clock UTC `dateTakenMs` convention + `file_mtime` instant fallback, ExifTool subprocess batching instead of C++ FFI, `256 KB` dump cap, on-demand metadata status rather than pre-populated table, `Assets.is_favorite` reuse instead of extra column.
+- **Part 0 `clippy --all-targets` (`0c`):** Excluded from `scripts/verify.mjs` because pre-existing test code has `49` clippy errors (> ~40 line cap).
+- **Existing test struct updates (zero assertion logic relaxed):** Added `is_favorite: false`, updated `migrations_applied` (`8 -> 9 -> 10`), added `..Default::default()` / `filters: None` to `AssetFilterDto` literals, and tightened `changed_file_is_extracted_again` (mtime change without size change, to catch `MA-6`) and `date_range_includes_the_whole_last_day` (`a2` at `23:59:59.999`, to catch `MB-3`).
+- **Diagnostic benchmark addition:** Kept `diag_search_shapes` (3 repeats) alongside the 20-second per-shape `tokio::time::timeout` and optional `PM_BENCH_SHAPE` env filter inside `src-tauri/src/bench/mod.rs`.
+- **Early stop at Commit 2 (`023fa7b`):** Stopped before C1, C2, and D at `10,735` cumulative inserted lines per the ~10,000-line mark and orchestrator decision.
+
+---
 
 ## 8. Known gaps and risks
-_(Updated as commits complete)_
+
+- **Remaining themes C1, C2, D are not implemented** (favourites UI/tags/multi-select, albums/left column, thumbnail pre-generation).
+- **Real photos & Windows hardware timings:** `~/Desktop/pm-raw-sample/` was absent here (`not proven on real photos`), and owner manual checks 1–8 + `windows\bench-3A-*.txt` benchmarks on the Windows laptop are not run by the agent.
+- **Difficult areas caught during verification:**
+  1. `S1` SQLite planner regression (`(primary_file_id=? AND rowid=?)` loop) resolved cleanly with unary `+a.rowid`.
+  2. Signed `i64::saturating_sub` in Rust saturates to `i64::MIN`, not `0` (caught on `S2` offset calculation; fixed with `.max(0)`).
+  3. ExifTool `-G1 -n` reports dimensions under format-specific groups (`PNG:ImageWidth` vs `File:ImageWidth`) and GPS sign under `GPSLatitudeRef` vs signed `Composite:GPSLatitude`.
+
+---
 
 ## 9. Questions for the human / orchestrator
-_(Updated if needed)_
+
+None remaining for this stop checkpoint; ready for owner manual checks on commits 0–2 and scheduling follow-up work for Themes C1, C2, and D.
+
+---
 
 ## Concepts used (for the owner, a React developer learning Rust and Git)
-_(Updated at completion, max 5 items)_
+
+1. **Trait objects & boxed async Futures (`BatchExtractor`):** Rust traits with async methods can return a `Pin<Box<dyn Future<...> + Send + 'a>>` so production (`SystemBatchExtractor`) and test doubles (`StubBatchExtractor`) share one interface without extra async-trait crates (`src-tauri/src/metadata/mod.rs:241-260`).
+2. **Lifetime-tied query building (`sqlx::QueryBuilder<'a, Sqlite>`):** Borrowing validated string references across helper functions with lifetime `'a` guarantees SQL fragments stay static (`&'static str`) while values stay bound as parameters (`src-tauri/src/database/search.rs:324-357`).
+3. **Pure scheduler state machine:** Isolating `next_background_task(&state) -> Option<BackgroundTask>` from `async`/Tauri runtime locking lets deterministic unit tests exhaustively verify scheduling priority rules without timers or locks (`src-tauri/src/jobs/background.rs:45`).
+4. **SQLite query plan control (`+a.rowid IN (...)`):** Unary `+` disables index usage on one column in SQLite so `idx_assets_primary_file` seeks only by `primary_file_id` instead of looping over a large `IN` subquery (`src-tauri/src/database/search.rs:347-357`).
+5. **Scoped per-commit Git checkpoints (`git show --stat`):** Committing one coherent theme per commit (`1d5eefa` -> `5a36376` -> `023fa7b`) and verifying CI per commit keeps bisecting, size budgeting, and safe stopping straightforward.
