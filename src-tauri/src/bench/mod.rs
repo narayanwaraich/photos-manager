@@ -165,6 +165,7 @@ fn count_assets_folder_nojoin_sql() -> &'static str {
        AND f.status != 'missing';"
 }
 
+#[cfg(target_os = "macos")]
 fn parse_size_token_to_bytes(token: &str) -> Option<u64> {
     let s = token.trim();
     if s.is_empty() {

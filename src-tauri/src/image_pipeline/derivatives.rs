@@ -4475,4 +4475,224 @@ mod tests {
             prev_res.height,
         );
     }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct TreeSnapshot {
+        dirs: Vec<PathBuf>,
+        files: Vec<(PathBuf, Vec<u8>, std::time::SystemTime)>,
+    }
+
+    fn collect_tree_snapshot(
+        root: &Path,
+        current: &Path,
+        dirs: &mut Vec<PathBuf>,
+        files: &mut Vec<(PathBuf, Vec<u8>, std::time::SystemTime)>,
+    ) {
+        let mut entries: Vec<_> = std::fs::read_dir(current)
+            .expect("read_dir")
+            .map(|res| res.expect("dir entry"))
+            .collect();
+        entries.sort_by_key(|e| e.file_name());
+
+        for entry in entries {
+            let path = entry.path();
+            let rel = path.strip_prefix(root).expect("strip prefix").to_path_buf();
+            let ftype = entry.file_type().expect("file_type");
+            if ftype.is_dir() {
+                dirs.push(rel);
+                collect_tree_snapshot(root, &path, dirs, files);
+            } else {
+                let bytes = std::fs::read(&path).expect("read original bytes");
+                let modified = std::fs::metadata(&path)
+                    .expect("metadata")
+                    .modified()
+                    .expect("modified time");
+                files.push((rel, bytes, modified));
+            }
+        }
+    }
+
+    fn snapshot_tree(root: &Path) -> TreeSnapshot {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        collect_tree_snapshot(root, root, &mut dirs, &mut files);
+        dirs.sort();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        TreeSnapshot { dirs, files }
+    }
+
+    fn assert_tree_unchanged(root: &Path, before: &TreeSnapshot) {
+        let after = snapshot_tree(root);
+        assert_eq!(
+            after.dirs, before.dirs,
+            "directory listing changed in original root"
+        );
+        assert_eq!(
+            after.files.len(),
+            before.files.len(),
+            "file count changed in original root"
+        );
+        for (a, b) in after.files.iter().zip(before.files.iter()) {
+            assert_eq!(a.0, b.0, "file listing mismatch");
+            assert_eq!(a.1, b.1, "bytes changed for original {:?}", a.0);
+            assert_eq!(a.2, b.2, "modified time changed for original {:?}", a.0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn originals_are_never_modified_by_scan_derivatives_or_raw_preview() {
+        let temp = tempdir().expect("tempdir");
+        let db_path = temp.path().join("catalogue.db");
+        let cache_dir = temp.path().join("cache");
+        let probe_cache = temp.path().join("probe_cache");
+        std::fs::create_dir_all(&cache_dir).expect("create cache_dir");
+
+        let pool = init_pool(&db_path).await.expect("init_pool");
+        let ctx = test_context();
+        let dialog_guard = DialogGuard::default();
+
+        let root_path = temp.path().join("originals_root");
+        let sub_dir = root_path.join("sub");
+        std::fs::create_dir_all(&sub_dir).expect("create sub_dir");
+
+        let fixtures = fixtures_dir();
+        std::fs::copy(
+            fixtures.join("image_orientation_1.jpg"),
+            root_path.join("photo_1.jpg"),
+        )
+        .expect("copy jpg1");
+        std::fs::copy(
+            fixtures.join("image_orientation_6.jpg"),
+            sub_dir.join("photo_6.jpg"),
+        )
+        .expect("copy jpg6");
+        std::fs::copy(
+            fixtures.join("image_plain.png"),
+            root_path.join("plain.png"),
+        )
+        .expect("copy png");
+        std::fs::copy(
+            fixtures.join("corrupt_truncated.jpg"),
+            root_path.join("corrupt.jpg"),
+        )
+        .expect("copy corrupt");
+        std::fs::copy(
+            fixtures.join("not_an_image.txt"),
+            root_path.join("notes.txt"),
+        )
+        .expect("copy txt");
+        std::fs::copy(
+            fixtures.join("fixture_blocked.svg"),
+            root_path.join("blocked.svg"),
+        )
+        .expect("copy svg");
+        std::fs::copy(fixtures.join("not_an_image.txt"), sub_dir.join("shot.dng"))
+            .expect("copy dng placeholder");
+
+        let processor = Arc::new(VipsImageProcessor::new().expect("VipsImageProcessor"));
+        // Generate a real WebP fixture inside the root before taking the original snapshot.
+        processor
+            .generate_derivative_atomic(
+                &fixtures.join("image_plain.png"),
+                &root_path.join("photo.webp"),
+                ThumbnailGenOptions {
+                    max_edge: 128,
+                    quality: 80,
+                },
+            )
+            .expect("create webp original fixture");
+
+        let heic_outcome = probe_heic_decoder(
+            processor.clone(),
+            Some(fixtures.join("image_orientation_6.heic")),
+            probe_cache,
+        )
+        .await;
+        if std::env::var("REQUIRE_HEIC").as_deref() == Ok("1") {
+            assert_eq!(
+                heic_outcome,
+                HeicProbeOutcome::Supported,
+                "REQUIRE_HEIC=1 but HEIC decoding is unsupported"
+            );
+        }
+        if heic_outcome == HeicProbeOutcome::Supported {
+            std::fs::copy(
+                fixtures.join("image_orientation_6.heic"),
+                root_path.join("orient6.heic"),
+            )
+            .expect("copy heic6");
+            std::fs::copy(
+                fixtures.join("image_display_p3.heic"),
+                sub_dir.join("p3.heic"),
+            )
+            .expect("copy heic p3");
+        }
+
+        let target = root_path.clone();
+        let add_res = add_root_with_picker(&pool, &ctx, &dialog_guard, None, move || {
+            let t = target.clone();
+            async move { Some(t) }
+        })
+        .await
+        .expect("add_root");
+        let root_id = RootId::from(add_res.root_id.expect("root_id"));
+
+        // Record full bytes, modified times, and directory listing before any processing.
+        let before = snapshot_tree(&root_path);
+
+        scan_root(
+            &pool,
+            &root_id,
+            ScanOptions::default(),
+            ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .expect("scan_root");
+
+        let jpeg_preview =
+            std::fs::read(fixtures.join("image_orientation_6.jpg")).expect("read jpg for dng");
+        let raw_extractor = FakeRawExtractor::returning_jpeg(jpeg_preview);
+        let svc = DerivativeService::new_with_extractors(
+            pool.clone(),
+            cache_dir,
+            processor,
+            raw_extractor.clone(),
+            GENERATION_TIMEOUT,
+            PROCESSOR_VERSION,
+            GENERATION_CONCURRENCY_LIMIT,
+        );
+
+        let asset_rows: Vec<(String, Option<String>)> =
+            sqlx::query_as("SELECT id, format FROM assets ORDER BY id;")
+                .fetch_all(&pool)
+                .await
+                .expect("list scanned assets");
+        assert!(
+            asset_rows.len() >= 5,
+            "expected at least 5 scanned assets (jpg1, jpg6, png, webp, dng, corrupt)"
+        );
+
+        let mut ok_count = 0usize;
+        for (id_str, fmt) in &asset_rows {
+            let asset_id = AssetId::from(id_str.clone());
+            let thumb_res = svc
+                .get_or_generate(&asset_id, DerivativeKind::ThumbGrid)
+                .await;
+            let preview_res = svc
+                .get_or_generate(&asset_id, DerivativeKind::Preview)
+                .await;
+            if fmt.as_deref() == Some("dng") {
+                assert!(thumb_res.is_ok(), "dng thumb_grid must succeed");
+                assert!(preview_res.is_ok(), "dng preview must succeed");
+                assert_eq!(raw_extractor.calls(), 1, "raw_preview cached and reused");
+            }
+            if thumb_res.is_ok() && preview_res.is_ok() {
+                ok_count += 1;
+            }
+        }
+        assert!(ok_count >= 5, "good originals must produce derivatives");
+
+        assert_tree_unchanged(&root_path, &before);
+    }
 }
