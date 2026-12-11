@@ -154,6 +154,7 @@ pub fn run() {
             commands::get_background_status,
             commands::start_background_work,
             commands::get_asset_details,
+            commands::list_filter_options,
         ])
         // Register asynchronous custom URI scheme protocol for on-demand derivatives (spec §7.2, TASK-2A l)
         // macOS: asset-thumb://localhost/<asset_id>/<kind>[?v=<version>]
@@ -315,6 +316,7 @@ pub fn run() {
                         std::process::exit(1);
                     }
                     background_coordinator.spawn_loop();
+                    database::spawn_search_reconcile(pool.clone());
                     watcher::spawn_watcher_and_scheduler(
                         pool,
                         std::sync::Arc::clone(&active_checks.0),

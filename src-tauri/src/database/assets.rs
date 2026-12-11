@@ -433,7 +433,7 @@ pub fn list_assets_folder_query_sql(
     }
 }
 
-async fn choose_folder_query_shape(
+pub async fn choose_folder_query_shape(
     conn: &mut SqliteConnection,
     folder_id: &str,
 ) -> Result<FolderQueryShape, CatalogueError> {

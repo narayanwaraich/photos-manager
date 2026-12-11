@@ -29,6 +29,8 @@ import {
   type CacheInfo,
   FolderTreeNodeSchema,
   type FolderTreeNode,
+  FilterOptionsSchema,
+  type FilterOptions,
   StartScanResultSchema,
   type StartScanResult,
   ScanEventSchema,
@@ -265,4 +267,11 @@ export async function getBackgroundStatus(): Promise<CommandResult<BackgroundSta
  */
 export async function startBackgroundWork(): Promise<CommandResult<null>> {
   return invokeCommand("start_background_work", undefined, z.null());
+}
+
+/**
+ * Lists up to 200 distinct camera models and lens models with visible asset counts.
+ */
+export async function listFilterOptions(): Promise<CommandResult<FilterOptions>> {
+  return invokeCommand("list_filter_options", undefined, FilterOptionsSchema);
 }

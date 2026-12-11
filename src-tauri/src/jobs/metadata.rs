@@ -1477,4 +1477,150 @@ mod tests {
         let summary = run_metadata_probe_on_dir(Path::new(&sample_env)).await;
         println!("{summary}");
     }
+
+    #[tokio::test]
+    async fn fts_row_exists_for_every_asset_with_metadata() {
+        let (_temp, pool, root_id, _dir) = setup_scanned_root(&[
+            ("image_orientation_1.jpg", "alpine_sunrise.jpg"),
+            ("image_orientation_1.jpg", "coastal_fog.jpg"),
+        ])
+        .await;
+
+        let extractor = StubBatchExtractor::new(|batch| {
+            Ok(batch
+                .iter()
+                .map(|_| {
+                    let mut m = Map::new();
+                    m.insert("File:ImageWidth".into(), Value::from(800));
+                    m.insert("File:ImageHeight".into(), Value::from(600));
+                    m.insert("IFD0:Make".into(), Value::from("Nikon"));
+                    m.insert("IFD0:Model".into(), Value::from("Z6"));
+                    m.insert("IFD0:ImageDescription".into(), Value::from("Morning mist"));
+                    m
+                })
+                .collect())
+        });
+        let cancel = AtomicBool::new(false);
+        run_metadata_job_for_root(&pool, &root_id, &extractor, &cancel, |_| {}).await;
+
+        let meta_cnt: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM asset_metadata;")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let fts_cnt: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM assets a JOIN asset_metadata m ON m.asset_id = a.id JOIN assets_fts fts ON fts.rowid = a.rowid;",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(meta_cnt.0, 2);
+        assert_eq!(fts_cnt.0, 2);
+
+        let mut conn = pool.acquire().await.unwrap();
+        let res = crate::database::list_assets_by_query(
+            &mut conn,
+            &crate::database::AssetQuery {
+                text: Some("nikon morning alpine".into()),
+                ..Default::default()
+            },
+            None,
+            None,
+            50,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.items.len(), 1);
+        assert_eq!(res.items[0].name, "alpine_sunrise.jpg");
+    }
+
+    #[tokio::test]
+    async fn failed_asset_still_has_a_search_row_with_its_file_name() {
+        let (_temp, pool, root_id, _dir) =
+            setup_scanned_root(&[("image_orientation_1.jpg", "unreadable_holiday.jpg")]).await;
+
+        let extractor = StubBatchExtractor::new(|_| Err(BatchError::Crashed));
+        let cancel = AtomicBool::new(false);
+        run_metadata_job_for_root(&pool, &root_id, &extractor, &cancel, |_| {}).await;
+
+        let status: (String,) = sqlx::query_as("SELECT extraction_status FROM asset_metadata;")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(status.0, "failed");
+
+        let mut conn = pool.acquire().await.unwrap();
+        let found = crate::database::count_assets_by_query(
+            &mut conn,
+            &crate::database::AssetQuery {
+                text: Some("holiday".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(found, 1);
+    }
+
+    #[tokio::test]
+    async fn rename_updates_the_search_row_after_the_next_run() {
+        let (_temp, pool, root_id, root_path) =
+            setup_scanned_root(&[("image_orientation_1.jpg", "before_rename_alpha.jpg")]).await;
+
+        let extractor = StubBatchExtractor::new(|batch| {
+            Ok(batch
+                .iter()
+                .map(|_| {
+                    let mut m = Map::new();
+                    m.insert("File:ImageWidth".into(), Value::from(640));
+                    m.insert("File:ImageHeight".into(), Value::from(480));
+                    m
+                })
+                .collect())
+        });
+        let cancel = AtomicBool::new(false);
+        run_metadata_job_for_root(&pool, &root_id, &extractor, &cancel, |_| {}).await;
+
+        std::fs::rename(
+            root_path.join("before_rename_alpha.jpg"),
+            root_path.join("after_rename_beta.jpg"),
+        )
+        .unwrap();
+        scan_root(
+            &pool,
+            &root_id,
+            ScanOptions::default(),
+            ScanCancel::new(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+
+        run_metadata_job_for_root(&pool, &root_id, &extractor, &cancel, |_| {}).await;
+
+        let mut conn = pool.acquire().await.unwrap();
+        assert_eq!(
+            crate::database::count_assets_by_query(
+                &mut conn,
+                &crate::database::AssetQuery {
+                    text: Some("alpha".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::database::count_assets_by_query(
+                &mut conn,
+                &crate::database::AssetQuery {
+                    text: Some("beta".into()),
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap(),
+            1
+        );
+    }
 }

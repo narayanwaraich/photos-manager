@@ -4,8 +4,9 @@ use thiserror::Error;
 
 use crate::commands::error::{fixed_message_for_code, IpcError};
 use crate::database::{
-    count_assets_by_filter, get_asset_detail, get_asset_metadata_details, list_assets_page,
-    list_folders_for_root, AssetFilter, AssetListCursor, ListAssetsFilter,
+    count_assets_by_query, get_asset_detail, get_asset_metadata_details, list_assets_by_query,
+    list_filter_options as db_list_filter_options, list_folders_for_root, AssetListCursor,
+    AssetQuery, OrientationFilter, MAX_TEXT_FILTER_CHARS,
 };
 use crate::domain::{AssetId, AssetStatus, CatalogueError, RootId, RootStatus};
 
@@ -21,6 +22,9 @@ pub enum CatalogError {
     #[error("The request parameters are invalid")]
     InvalidRequest,
 
+    #[error("The size parameter is out of range")]
+    SizeOutOfRange,
+
     #[error("The requested asset was not found")]
     NotFound,
 
@@ -33,6 +37,7 @@ impl CatalogError {
         match self {
             Self::InvalidCursor => "invalid_cursor",
             Self::InvalidRequest => "invalid_request",
+            Self::SizeOutOfRange => "size_out_of_range",
             Self::NotFound => "not_found",
             Self::Catalogue(err) => err.code(),
         }
@@ -47,12 +52,33 @@ impl From<CatalogError> for IpcError {
     }
 }
 
-/// Shared filter DTO across `count_assets` and `list_assets` (TASK-2B A1 c, C t).
+/// Optional structured search and metadata filter object (TASK-3A B3).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all = "camelCase")]
+pub struct AssetQueryDto {
+    pub root_id: Option<String>,
+    pub folder_id: Option<String>,
+    pub text: Option<String>,
+    pub date_from: Option<i64>,
+    pub date_to: Option<i64>,
+    pub size_min: Option<i64>,
+    pub size_max: Option<i64>,
+    pub min_width: Option<i64>,
+    pub min_height: Option<i64>,
+    pub orientation: Option<String>,
+    pub camera: Option<String>,
+    pub lens: Option<String>,
+    pub has_location: Option<bool>,
+    pub favourite_only: Option<bool>,
+}
+
+/// Shared filter DTO across `count_assets` and `list_assets` (TASK-2B A1 c, C t, TASK-3A B3).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, rename_all = "camelCase")]
 pub struct AssetFilterDto {
     pub root_id: Option<String>,
     pub folder_id: Option<String>,
+    pub filters: Option<AssetQueryDto>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -60,9 +86,24 @@ pub struct AssetFilterDto {
 pub struct ListAssetsRequestDto {
     pub root_id: Option<String>,
     pub folder_id: Option<String>,
+    pub filters: Option<AssetQueryDto>,
     pub cursor: Option<String>,
     pub offset: Option<i64>,
     pub limit: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterOptionCountDto {
+    pub value: String,
+    pub count: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FilterOptionsDto {
+    pub cameras: Vec<FilterOptionCountDto>,
+    pub lenses: Vec<FilterOptionCountDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,28 +253,89 @@ pub fn decode_cursor(encoded: &str) -> Result<AssetListCursor, CatalogError> {
     })
 }
 
-fn validate_asset_filter(root_id: Option<String>, folder_id: Option<String>) -> AssetFilter {
-    let clean_root = root_id.filter(|id| !id.trim().is_empty());
-    let clean_folder = folder_id.filter(|id| !id.trim().is_empty());
-    // `folderId` wins over `rootId` when both are provided (TASK-2B C t).
-    if clean_folder.is_some() {
-        AssetFilter {
-            root_id: None,
-            folder_id: clean_folder,
-        }
-    } else {
-        AssetFilter {
-            root_id: clean_root,
-            folder_id: None,
+fn validate_bounded_opt_string(raw: Option<String>) -> Result<Option<String>, CatalogError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_TEXT_FILTER_CHARS {
+        return Err(CatalogError::InvalidRequest);
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+pub fn validate_asset_query(
+    root_id: Option<String>,
+    folder_id: Option<String>,
+    filters: Option<AssetQueryDto>,
+) -> Result<AssetQuery, CatalogError> {
+    let f = filters.unwrap_or_default();
+    let clean_root = validate_bounded_opt_string(root_id.or(f.root_id))?;
+    let clean_folder = validate_bounded_opt_string(folder_id.or(f.folder_id))?;
+
+    if let (Some(from), Some(to)) = (f.date_from, f.date_to) {
+        if from > to {
+            return Err(CatalogError::InvalidRequest);
         }
     }
+    if let Some(smin) = f.size_min {
+        if smin < 0 {
+            return Err(CatalogError::SizeOutOfRange);
+        }
+    }
+    if let Some(smax) = f.size_max {
+        if smax < 0 {
+            return Err(CatalogError::SizeOutOfRange);
+        }
+    }
+    if let (Some(smin), Some(smax)) = (f.size_min, f.size_max) {
+        if smin > smax {
+            return Err(CatalogError::SizeOutOfRange);
+        }
+    }
+    if f.min_width.is_some_and(|w| w < 0) || f.min_height.is_some_and(|h| h < 0) {
+        return Err(CatalogError::InvalidRequest);
+    }
+
+    let orientation = match validate_bounded_opt_string(f.orientation)? {
+        Some(raw) => Some(OrientationFilter::parse(&raw).ok_or(CatalogError::InvalidRequest)?),
+        None => None,
+    };
+
+    // `folderId` wins over `rootId` when both are provided (TASK-2B C t).
+    let (resolved_root, resolved_folder) = if clean_folder.is_some() {
+        (None, clean_folder)
+    } else {
+        (clean_root, None)
+    };
+
+    Ok(AssetQuery {
+        root_id: resolved_root,
+        folder_id: resolved_folder,
+        text: validate_bounded_opt_string(f.text)?,
+        date_from: f.date_from,
+        date_to: f.date_to,
+        size_min: f.size_min,
+        size_max: f.size_max,
+        min_width: f.min_width,
+        min_height: f.min_height,
+        orientation,
+        camera: validate_bounded_opt_string(f.camera)?,
+        lens: validate_bounded_opt_string(f.lens)?,
+        has_location: f.has_location.unwrap_or(false),
+        favourite_only: f.favourite_only.unwrap_or(false),
+    })
 }
 
 /// Plain async service logic for `count_assets` (testable without Tauri runtime).
 pub async fn count_assets_impl(pool: &SqlitePool, filter: AssetFilterDto) -> Result<i64, IpcError> {
-    let db_filter = validate_asset_filter(filter.root_id, filter.folder_id);
+    let db_query = validate_asset_query(filter.root_id, filter.folder_id, filter.filters)
+        .map_err(IpcError::from)?;
     let mut conn = pool.acquire().await.map_err(CatalogueError::Database)?;
-    let total = count_assets_by_filter(&mut conn, &db_filter)
+    let total = count_assets_by_query(&mut conn, &db_query)
         .await
         .map_err(IpcError::from)?;
     Ok(total)
@@ -263,16 +365,11 @@ pub async fn list_assets_impl(
         .unwrap_or(DEFAULT_LIST_ASSETS_LIMIT)
         .clamp(1, MAX_LIST_ASSETS_LIMIT);
 
-    let asset_filter = validate_asset_filter(request.root_id, request.folder_id);
-    let filter = ListAssetsFilter {
-        filter: asset_filter,
-        cursor,
-        offset: request.offset,
-        limit,
-    };
+    let asset_query = validate_asset_query(request.root_id, request.folder_id, request.filters)
+        .map_err(IpcError::from)?;
 
     let mut conn = pool.acquire().await.map_err(CatalogueError::Database)?;
-    let page = list_assets_page(&mut conn, &filter)
+    let page = list_assets_by_query(&mut conn, &asset_query, cursor, request.offset, limit)
         .await
         .map_err(IpcError::from)?;
 
@@ -471,6 +568,39 @@ pub async fn get_asset_details(
     pool: tauri::State<'_, SqlitePool>,
 ) -> Result<AssetDetailsDto, IpcError> {
     get_asset_details_impl(&pool, &asset_id).await
+}
+
+/// Plain async service logic for `list_filter_options`.
+pub async fn list_filter_options_impl(pool: &SqlitePool) -> Result<FilterOptionsDto, IpcError> {
+    let mut conn = pool.acquire().await.map_err(CatalogueError::Database)?;
+    let rec = db_list_filter_options(&mut conn)
+        .await
+        .map_err(IpcError::from)?;
+    Ok(FilterOptionsDto {
+        cameras: rec
+            .cameras
+            .into_iter()
+            .map(|c| FilterOptionCountDto {
+                value: c.value,
+                count: c.count,
+            })
+            .collect(),
+        lenses: rec
+            .lenses
+            .into_iter()
+            .map(|l| FilterOptionCountDto {
+                value: l.value,
+                count: l.count,
+            })
+            .collect(),
+    })
+}
+
+#[tauri::command]
+pub async fn list_filter_options(
+    pool: tauri::State<'_, SqlitePool>,
+) -> Result<FilterOptionsDto, IpcError> {
+    list_filter_options_impl(&pool).await
 }
 
 #[cfg(test)]
@@ -1140,6 +1270,7 @@ mod tests {
             AssetFilterDto {
                 root_id: Some("r1".to_string()),
                 folder_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -1161,6 +1292,7 @@ mod tests {
             AssetFilterDto {
                 root_id: Some("r2".to_string()),
                 folder_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -1172,6 +1304,7 @@ mod tests {
             AssetFilterDto {
                 root_id: Some("r3".to_string()),
                 folder_id: None,
+                ..Default::default()
             },
         )
         .await
@@ -1660,6 +1793,7 @@ mod tests {
                         AssetFilterDto {
                             root_id: None,
                             folder_id: Some(target_fid.clone()),
+                            ..Default::default()
                         },
                     )
                     .await
@@ -1746,6 +1880,7 @@ mod tests {
                 AssetFilterDto {
                     root_id: None,
                     folder_id: Some(fid.to_string()),
+                    ..Default::default()
                 },
             )
             .await
@@ -1831,6 +1966,7 @@ mod tests {
             AssetFilterDto {
                 root_id: Some("r2".to_string()),
                 folder_id: Some("f1a".to_string()),
+                ..Default::default()
             },
         )
         .await
@@ -1898,6 +2034,7 @@ mod tests {
             AssetFilterDto {
                 root_id: None,
                 folder_id: Some("fa".to_string()),
+                ..Default::default()
             },
         )
         .await
@@ -2006,5 +2143,842 @@ mod tests {
         assert!(!json_str.contains("longitude"));
         assert!(!json_str.contains("28.6139"));
         assert!(!json_str.contains("77.2090"));
+    }
+
+    #[tokio::test]
+    async fn date_range_includes_the_whole_last_day() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("date_last_day.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+
+        insert_test_asset(
+            &pool,
+            "r1",
+            "froot",
+            "f1",
+            "a1",
+            "first.jpg",
+            100,
+            "present",
+            "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f2", "a2", "end.jpg", 200, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f3", "a3", "next.jpg", 300, "present", "present",
+        )
+        .await;
+
+        // 2024-03-14 00:00:00.000Z .. 2024-03-14 23:59:59.999Z
+        let day_start = 1_710_374_400_000i64;
+        let day_end = 1_710_460_799_999i64;
+        let next_day_00_00_00 = 1_710_460_800_000i64;
+
+        sqlx::query("UPDATE assets SET date_taken_ms = ? WHERE id = 'a1';")
+            .bind(day_start)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE assets SET date_taken_ms = ? WHERE id = 'a2';")
+            .bind(day_end)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE assets SET date_taken_ms = ? WHERE id = 'a3';")
+            .bind(next_day_00_00_00)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let filters = Some(AssetQueryDto {
+            date_from: Some(day_start),
+            date_to: Some(day_end),
+            ..Default::default()
+        });
+        let listed = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: filters.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("list");
+        let ids: Vec<String> = listed.items.into_iter().map(|i| i.asset_id).collect();
+        assert_eq!(ids, vec!["a2".to_string(), "a1".to_string()]);
+        assert_eq!(
+            count_assets_impl(
+                &pool,
+                AssetFilterDto {
+                    filters,
+                    ..Default::default()
+                }
+            )
+            .await
+            .unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn date_filter_excludes_unknown_dates() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("date_null.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "froot",
+            "f1",
+            "a1",
+            "known.jpg",
+            100,
+            "present",
+            "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "froot",
+            "f2",
+            "a2",
+            "unknown.jpg",
+            200,
+            "present",
+            "present",
+        )
+        .await;
+
+        sqlx::query("UPDATE assets SET date_taken_ms = 1710400000000 WHERE id = 'a1';")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let filters = Some(AssetQueryDto {
+            date_from: Some(1_710_300_000_000),
+            date_to: Some(1_710_500_000_000),
+            ..Default::default()
+        });
+        let listed = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: filters.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].asset_id, "a1");
+    }
+
+    #[tokio::test]
+    async fn orientation_filter_uses_post_rotation_dimensions() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("orient_swap.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f1", "a_land", "land.jpg", 100, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "froot",
+            "f2",
+            "a_rot_port",
+            "rot_port.jpg",
+            200,
+            "present",
+            "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f3", "a_sq", "sq.jpg", 300, "present", "present",
+        )
+        .await;
+
+        // Raw 4000x3000 + orientation 1 => landscape
+        sqlx::query(
+            "UPDATE assets SET width = 4000, height = 3000, orientation = 1 WHERE id = 'a_land';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Raw 4000x3000 + orientation 6 (90° CW) => post-rotation portrait (3000x4000)!
+        sqlx::query("UPDATE assets SET width = 4000, height = 3000, orientation = 6 WHERE id = 'a_rot_port';")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE assets SET width = 2000, height = 2000, orientation = 8 WHERE id = 'a_sq';",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let port = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: Some(AssetQueryDto {
+                    orientation: Some("portrait".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(port.items.len(), 1);
+        assert_eq!(port.items[0].asset_id, "a_rot_port");
+
+        let land = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: Some(AssetQueryDto {
+                    orientation: Some("landscape".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(land.items.len(), 1);
+        assert_eq!(land.items[0].asset_id, "a_land");
+
+        let sq = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: Some(AssetQueryDto {
+                    orientation: Some("square".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sq.items.len(), 1);
+        assert_eq!(sq.items[0].asset_id, "a_sq");
+    }
+
+    #[tokio::test]
+    async fn favourites_filter_uses_is_favorite() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("fav_filter.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f1", "a1", "1.jpg", 100, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f2", "a2", "2.jpg", 200, "present", "present",
+        )
+        .await;
+        sqlx::query("UPDATE assets SET is_favorite = 1 WHERE id = 'a2';")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let filters = Some(AssetQueryDto {
+            favourite_only: Some(true),
+            ..Default::default()
+        });
+        let listed = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: filters.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].asset_id, "a2");
+    }
+
+    #[tokio::test]
+    async fn has_location_filter_uses_both_coordinates() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("gps_filter.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        insert_test_asset(
+            &pool, "r1", "froot", "f1", "a_both", "both.jpg", 100, "present", "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "froot",
+            "f2",
+            "a_lat_only",
+            "lat.jpg",
+            200,
+            "present",
+            "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "froot",
+            "f3",
+            "a_lon_only",
+            "lon.jpg",
+            300,
+            "present",
+            "present",
+        )
+        .await;
+
+        sqlx::query("UPDATE assets SET latitude = 28.6, longitude = 77.2 WHERE id = 'a_both';")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE assets SET latitude = 28.6, longitude = NULL WHERE id = 'a_lat_only';")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE assets SET latitude = NULL, longitude = 77.2 WHERE id = 'a_lon_only';")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let listed = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: Some(AssetQueryDto {
+                    has_location: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed.items.len(), 1);
+        assert_eq!(listed.items[0].asset_id, "a_both");
+    }
+
+    #[tokio::test]
+    async fn list_filter_options_counts_and_limit() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("filter_opts.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        create_test_root_and_folder(&pool, "r_rem", "frem", "Removed", "removed").await;
+
+        for i in 0..210usize {
+            let fid = format!("f_{i:03}");
+            let aid = format!("a_{i:03}");
+            let cam = format!("Cam_{i:03}");
+            let lens = format!("Lens_{i:03}");
+            insert_test_asset(
+                &pool,
+                "r1",
+                "froot",
+                &fid,
+                &aid,
+                &format!("{i}.jpg"),
+                i as i64,
+                "present",
+                "present",
+            )
+            .await;
+            sqlx::query("UPDATE assets SET camera_model = ?, lens_model = ? WHERE id = ?;")
+                .bind(if i < 3 { "PopularCam" } else { &cam })
+                .bind(if i < 2 { "PopularLens" } else { &lens })
+                .bind(&aid)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        // Removed root & missing asset must be excluded from options.
+        insert_test_asset(
+            &pool, "r_rem", "frem", "f_hidden", "a_hidden", "h.jpg", 999, "present", "present",
+        )
+        .await;
+        sqlx::query("UPDATE assets SET camera_model = 'HiddenCam' WHERE id = 'a_hidden';")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let opts = list_filter_options_impl(&pool)
+            .await
+            .expect("list_filter_options");
+        assert_eq!(opts.cameras.len(), 200);
+        assert_eq!(opts.lenses.len(), 200);
+        assert_eq!(opts.cameras[0].value, "PopularCam");
+        assert_eq!(opts.cameras[0].count, 3);
+        assert_eq!(opts.lenses[0].value, "PopularLens");
+        assert_eq!(opts.lenses[0].count, 2);
+        assert!(!opts.cameras.iter().any(|c| c.value == "HiddenCam"));
+    }
+
+    #[tokio::test]
+    async fn count_matches_listed_total_with_every_filter() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("count_every_filter.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        create_test_root_and_folder(&pool, "r_rem", "frem", "Rem", "removed").await;
+        insert_folder_row(&pool, "sub", "r1", Some("froot"), "Sub", "present", b"sub").await;
+
+        let specs = [
+            (
+                "a1",
+                "froot",
+                "beach_canon.jpg",
+                5000,
+                1_710_000_000_000i64,
+                Some(1_710_000_000_000i64),
+                Some("Canon R5"),
+                Some("RF 50"),
+                4000,
+                3000,
+                1,
+                Some(28.6),
+                Some(77.2),
+                1,
+                "present",
+                "present",
+                "r1",
+            ),
+            (
+                "a2",
+                "sub",
+                "beach_nikon.jpg",
+                15000,
+                1_711_000_000_000i64,
+                Some(1_711_000_000_000i64),
+                Some("Nikon Z8"),
+                Some("Z 35"),
+                3000,
+                4000,
+                1,
+                None,
+                None,
+                0,
+                "present",
+                "error",
+                "r1",
+            ),
+            (
+                "a3",
+                "sub",
+                "mountain.jpg",
+                25000,
+                1_712_000_000_000i64,
+                None,
+                Some("Canon R5"),
+                None,
+                4000,
+                3000,
+                6,
+                Some(10.0),
+                Some(20.0),
+                1,
+                "present",
+                "present",
+                "r1",
+            ),
+            // Hidden by file/asset/root status: must never be counted or listed!
+            (
+                "a_miss_file",
+                "froot",
+                "beach_miss.jpg",
+                5000,
+                1_710_500_000_000i64,
+                Some(1_710_500_000_000i64),
+                Some("Canon R5"),
+                None,
+                4000,
+                3000,
+                1,
+                Some(1.0),
+                Some(2.0),
+                1,
+                "missing",
+                "present",
+                "r1",
+            ),
+            (
+                "a_miss_asset",
+                "froot",
+                "beach_gone.jpg",
+                5000,
+                1_710_600_000_000i64,
+                Some(1_710_600_000_000i64),
+                Some("Canon R5"),
+                None,
+                4000,
+                3000,
+                1,
+                Some(1.0),
+                Some(2.0),
+                1,
+                "present",
+                "missing",
+                "r1",
+            ),
+            (
+                "a_rem_root",
+                "frem",
+                "beach_rem.jpg",
+                5000,
+                1_710_700_000_000i64,
+                Some(1_710_700_000_000i64),
+                Some("Canon R5"),
+                None,
+                4000,
+                3000,
+                1,
+                Some(1.0),
+                Some(2.0),
+                1,
+                "present",
+                "present",
+                "r_rem",
+            ),
+        ];
+
+        for (
+            i,
+            (
+                aid,
+                fid,
+                name,
+                sz,
+                mtime,
+                dms,
+                cam,
+                lens,
+                w,
+                h,
+                ori,
+                lat,
+                lon,
+                fav,
+                fstat,
+                astat,
+                rid,
+            ),
+        ) in specs.iter().enumerate()
+        {
+            let file_id = format!("f_{i}");
+            insert_test_asset(&pool, rid, fid, &file_id, aid, name, *mtime, fstat, astat).await;
+            sqlx::query("UPDATE files SET size_bytes = ? WHERE id = ?;")
+                .bind(sz)
+                .bind(&file_id)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "UPDATE assets SET date_taken_ms = ?, camera_model = ?, lens_model = ?, width = ?, height = ?, orientation = ?, latitude = ?, longitude = ?, is_favorite = ? WHERE id = ?;",
+            )
+            .bind(dms)
+            .bind(cam)
+            .bind(lens)
+            .bind(w)
+            .bind(h)
+            .bind(ori)
+            .bind(lat)
+            .bind(lon)
+            .bind(fav)
+            .bind(aid)
+            .execute(&pool)
+            .await
+            .unwrap();
+            sqlx::query(
+                "INSERT INTO asset_metadata (asset_id, extraction_status, metadata_version, extracted_at_ms, source_size_bytes, source_modified_at_ms, source_name, caption, truncated)
+                 VALUES (?, 'success', 1, 1000, ?, ?, ?, NULL, 0);",
+            )
+            .bind(aid)
+            .bind(sz)
+            .bind(mtime)
+            .bind(name)
+            .execute(&pool)
+            .await
+            .unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            crate::database::search::refresh_search_row(&mut conn, aid)
+                .await
+                .unwrap();
+        }
+
+        let cases = [
+            AssetQueryDto {
+                text: Some("beach".into()),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                date_from: Some(1_710_000_000_000),
+                date_to: Some(1_711_500_000_000),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                size_min: Some(1000),
+                size_max: Some(20000),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                min_width: Some(3500),
+                min_height: Some(2500),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                orientation: Some("portrait".into()),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                camera: Some("Canon R5".into()),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                lens: Some("RF 50".into()),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                has_location: Some(true),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                favourite_only: Some(true),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                folder_id: Some("froot".into()),
+                camera: Some("Canon R5".into()),
+                has_location: Some(true),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                text: Some("beach".into()),
+                folder_id: Some("sub".into()),
+                orientation: Some("portrait".into()),
+                ..Default::default()
+            },
+        ];
+
+        for q in cases {
+            let total = count_assets_impl(
+                &pool,
+                AssetFilterDto {
+                    filters: Some(q.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut collected = Vec::new();
+            let mut offset = 0i64;
+            loop {
+                let page = list_assets_impl(
+                    &pool,
+                    ListAssetsRequestDto {
+                        filters: Some(q.clone()),
+                        offset: Some(offset),
+                        limit: Some(1),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                if page.items.is_empty() {
+                    break;
+                }
+                offset += page.items.len() as i64;
+                collected.extend(page.items);
+            }
+            assert_eq!(total, collected.len() as i64, "mismatch for filter {q:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn folder_filter_still_equals_brute_force_subtree() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("folder_subtree_filter.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+        insert_folder_row(&pool, "fa", "r1", Some("froot"), "A", "present", b"fa").await;
+        insert_folder_row(&pool, "fb", "r1", Some("fa"), "B", "present", b"fb").await;
+        insert_folder_row(&pool, "fc", "r1", Some("froot"), "C", "present", b"fc").await;
+
+        insert_test_asset(
+            &pool,
+            "r1",
+            "fa",
+            "f1",
+            "a1",
+            "hit_a.jpg",
+            100,
+            "present",
+            "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "fb",
+            "f2",
+            "a2",
+            "hit_b.jpg",
+            200,
+            "present",
+            "present",
+        )
+        .await;
+        insert_test_asset(
+            &pool,
+            "r1",
+            "fc",
+            "f3",
+            "a3",
+            "hit_c.jpg",
+            300,
+            "present",
+            "present",
+        )
+        .await;
+        sqlx::query("UPDATE assets SET is_favorite = 1;")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let listed = list_assets_impl(
+            &pool,
+            ListAssetsRequestDto {
+                filters: Some(AssetQueryDto {
+                    folder_id: Some("fa".into()),
+                    favourite_only: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let ids: Vec<String> = listed.items.into_iter().map(|i| i.asset_id).collect();
+        assert_eq!(ids, vec!["a2".to_string(), "a1".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn offset_and_keyset_still_work_with_filters() {
+        let temp = tempdir().expect("tempdir");
+        let pool = init_pool(&temp.path().join("paging_filters.db"))
+            .await
+            .expect("init");
+        create_test_root_and_folder(&pool, "r1", "froot", "R1", "active").await;
+
+        for i in 0..10usize {
+            let fid = format!("f_{i:02}");
+            let aid = format!("a_{i:02}");
+            let mtime = 1000 + ((i / 2) as i64) * 10; // intentional ties
+            insert_test_asset(
+                &pool,
+                "r1",
+                "froot",
+                &fid,
+                &aid,
+                &format!("trip_{i:02}.jpg"),
+                mtime,
+                "present",
+                "present",
+            )
+            .await;
+            sqlx::query("UPDATE assets SET is_favorite = 1 WHERE id = ?;")
+                .bind(&aid)
+                .execute(&pool)
+                .await
+                .unwrap();
+            sqlx::query(
+                "INSERT INTO asset_metadata (asset_id, extraction_status, metadata_version, extracted_at_ms, source_size_bytes, source_modified_at_ms, source_name, truncated)
+                 VALUES (?, 'success', 1, 1000, 100, ?, ?, 0);",
+            )
+            .bind(&aid)
+            .bind(mtime)
+            .bind(format!("trip_{i:02}.jpg"))
+            .execute(&pool)
+            .await
+            .unwrap();
+            let mut conn = pool.acquire().await.unwrap();
+            crate::database::search::refresh_search_row(&mut conn, &aid)
+                .await
+                .unwrap();
+        }
+
+        for filters in [
+            AssetQueryDto {
+                favourite_only: Some(true),
+                ..Default::default()
+            },
+            AssetQueryDto {
+                text: Some("trip".into()),
+                ..Default::default()
+            },
+        ] {
+            let mut by_keyset = Vec::new();
+            let mut cursor = None;
+            loop {
+                let page = list_assets_impl(
+                    &pool,
+                    ListAssetsRequestDto {
+                        filters: Some(filters.clone()),
+                        cursor,
+                        limit: Some(3),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                by_keyset.extend(page.items.into_iter().map(|i| i.asset_id));
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+
+            let mut by_offset = Vec::new();
+            let mut off = 0i64;
+            loop {
+                let page = list_assets_impl(
+                    &pool,
+                    ListAssetsRequestDto {
+                        filters: Some(filters.clone()),
+                        offset: Some(off),
+                        limit: Some(3),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+                if page.items.is_empty() {
+                    break;
+                }
+                off += page.items.len() as i64;
+                by_offset.extend(page.items.into_iter().map(|i| i.asset_id));
+            }
+            assert_eq!(by_keyset.len(), 10);
+            assert_eq!(by_keyset, by_offset);
+        }
     }
 }

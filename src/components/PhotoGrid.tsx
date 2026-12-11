@@ -4,6 +4,7 @@ import {
   countAssets,
   detectThumbPlatform,
   getAsset,
+  getBackgroundStatus,
   getThumbnailStats,
   listAssets,
   listRoots,
@@ -11,9 +12,20 @@ import {
   thumbUrl,
   type AssetDetail,
   type AssetListItem,
+  type BackgroundStatus,
   type RootSummary,
   type ThumbnailStats,
 } from "../lib/tauri";
+import { listen } from "@tauri-apps/api/event";
+import {
+  filtersToRequest,
+  hasAnySearchFilter,
+  incompleteBannerText,
+  listIdentityKey,
+  type LibraryScope,
+  type SearchFilters,
+} from "../lib/filterChips";
+import { SearchBar } from "./SearchBar";
 import { columnsFor, computeVisibleRange } from "../lib/gridLayout";
 import {
   formatCamera,
@@ -114,14 +126,29 @@ export function PhotoGrid({
 
   const [roots, setRoots] = useState<RootSummary[]>([]);
 
+  const [searchFilters, setSearchFilters] = useState<SearchFilters>({});
+  const [bgStatus, setBgStatus] = useState<BackgroundStatus | null>(null);
+  const [metadataDoneRevision, setMetadataDoneRevision] = useState<number>(0);
+
   const filterRootId = filter.kind === "root" ? filter.rootId : undefined;
   const filterFolderId = filter.kind === "folder" ? filter.folderId : undefined;
-  const filterKey =
-    filter.kind === "all"
-      ? "all"
-      : filter.kind === "root"
-        ? `root:${filter.rootId}`
-        : `folder:${filter.folderId}`;
+  const hasFilters = useMemo(() => hasAnySearchFilter(searchFilters), [searchFilters]);
+  const scope: LibraryScope = useMemo(
+    () => ({
+      kind: filter.kind,
+      rootId: filterRootId,
+      folderId: filterFolderId,
+    }),
+    [filter.kind, filterRootId, filterFolderId],
+  );
+  const queryRequest = useMemo(
+    () => filtersToRequest(scope, searchFilters),
+    [scope, searchFilters],
+  );
+  const filterKey = useMemo(
+    () => listIdentityKey(scope, searchFilters),
+    [scope, searchFilters],
+  );
 
   const [totalCount, setTotalCount] = useState<number | null>(null);
   const [loadedWindows, setLoadedWindows] = useState<WindowMap>({});
@@ -170,11 +197,8 @@ export function PhotoGrid({
   const inFlightWindowsRef = useRef<Set<number>>(new Set());
   const viewportCenterWindowRef = useRef<number>(0);
   const neededWindowsRef = useRef<number[]>([]);
-  const activeFilterRef = useRef<{ rootId?: string; folderId?: string }>({
-    rootId: filterRootId,
-    folderId: filterFolderId,
-  });
-  activeFilterRef.current = { rootId: filterRootId, folderId: filterFolderId };
+  const activeFilterRef = useRef(queryRequest);
+  activeFilterRef.current = queryRequest;
 
   const frameTimestampsRef = useRef<number[]>([]);
   const lastScrollMsRef = useRef<number>(0);
@@ -192,7 +216,7 @@ export function PhotoGrid({
   }, []);
 
   const refreshTotalAndReset = useCallback(
-    async (nextFilter: { rootId?: string; folderId?: string }, resetScroll: boolean) => {
+    async (nextRequest: typeof queryRequest, resetScroll: boolean) => {
       const gen = ++generationRef.current;
       inFlightWindowsRef.current.clear();
       loadedWindowsRef.current = {};
@@ -209,10 +233,7 @@ export function PhotoGrid({
         }
       }
 
-      const res = await countAssets({
-        rootId: nextFilter.rootId,
-        folderId: nextFilter.folderId,
-      });
+      const res = await countAssets(nextRequest);
       if (isStale(gen, generationRef.current)) return;
 
       if (res.status === "ok") {
@@ -232,15 +253,47 @@ export function PhotoGrid({
     }
   }, [fetchRootsList, refreshSignal, liveRoots]);
 
+  const prevBgRunningRef = useRef<string>("none");
+  useEffect(() => {
+    let active = true;
+    const pollStatus = async () => {
+      if (document.visibilityState === "hidden") return;
+      const res = await getBackgroundStatus();
+      if (!active || res.status !== "ok") return;
+      setBgStatus(res.data);
+      if (prevBgRunningRef.current === "metadata" && res.data.running !== "metadata") {
+        setMetadataDoneRevision((prev) => prev + 1);
+      }
+      prevBgRunningRef.current = res.data.running;
+    };
+
+    void pollStatus();
+    let unlisten: (() => void) | undefined;
+    void listen("background-status-changed", () => {
+      void pollStatus();
+    }).then((fn) => {
+      if (active) {
+        unlisten = fn;
+      } else {
+        fn();
+      }
+    });
+    const timer = setInterval(() => {
+      void pollStatus();
+    }, 5000);
+    return () => {
+      active = false;
+      clearInterval(timer);
+      if (unlisten) unlisten();
+    };
+  }, [refreshSignal]);
+
   const prevFilterKeyRef = useRef<string>(filterKey);
   useEffect(() => {
     const filterChanged = prevFilterKeyRef.current !== filterKey;
     prevFilterKeyRef.current = filterKey;
-    void refreshTotalAndReset(
-      { rootId: filterRootId, folderId: filterFolderId },
-      filterChanged,
-    );
-  }, [refreshTotalAndReset, filterKey, filterRootId, filterFolderId, refreshSignal]);
+    void refreshTotalAndReset(queryRequest, filterChanged);
+  }, [refreshTotalAndReset, filterKey, queryRequest, refreshSignal]);
 
   const effectiveRoots = liveRoots ?? roots;
   const availabilityByRoot = useMemo(
@@ -359,6 +412,7 @@ export function PhotoGrid({
       void listAssets({
         rootId: currentFilter.rootId,
         folderId: currentFilter.folderId,
+        filters: currentFilter.filters,
         offset: nextWin * WINDOW_SIZE,
         limit: WINDOW_SIZE,
       }).then((res) => {
@@ -803,7 +857,7 @@ export function PhotoGrid({
           alignItems: "center",
           gap: "1rem",
           flexWrap: "wrap",
-          marginBottom: "1rem",
+          marginBottom: "0.75rem",
         }}
       >
         <div style={{ display: "flex", alignItems: "baseline", gap: "0.75rem" }}>
@@ -813,6 +867,35 @@ export function PhotoGrid({
           </span>
         </div>
       </div>
+
+      <SearchBar
+        filters={searchFilters}
+        onChange={setSearchFilters}
+        disabled={!hasFilters && effectiveRoots.every((r) => r.fileCount === 0)}
+        viewerOpen={viewerOpen}
+        metadataDoneRevision={metadataDoneRevision}
+      />
+
+      {(() => {
+        const banner = incompleteBannerText(searchFilters, bgStatus);
+        if (!banner) return null;
+        return (
+          <div
+            role="status"
+            style={{
+              padding: "0.55rem 0.85rem",
+              marginBottom: "0.75rem",
+              backgroundColor: "#eff6ff",
+              border: "1px solid #bfdbfe",
+              borderRadius: "6px",
+              color: "#1e3a8a",
+              fontSize: "0.86rem",
+            }}
+          >
+            {banner}
+          </div>
+        );
+      })()}
 
       {import.meta.env.DEV && (
         <div
@@ -878,12 +961,7 @@ export function PhotoGrid({
           <button
             type="button"
             className="pg-btn"
-            onClick={() =>
-              void refreshTotalAndReset(
-                { rootId: filterRootId, folderId: filterFolderId },
-                false,
-              )
-            }
+            onClick={() => void refreshTotalAndReset(queryRequest, false)}
             style={{
               padding: "0.4rem 0.85rem",
               backgroundColor: "#ffffff",
@@ -903,12 +981,34 @@ export function PhotoGrid({
         <p style={{ color: "#334155", margin: "2rem 0" }}>Loading photos…</p>
       )}
 
-      {!loadingInitial && !listError && safeTotal === 0 && (
-        <p style={{ color: "#334155", margin: "2rem 0" }}>
-          {filter.kind === "all"
-            ? "No photos yet. Add a folder and press Scan."
-            : "No supported photos in this folder yet."}
-        </p>
+      {!loadingInitial && !listError && (totalCount ?? 0) === 0 && (
+        <div style={{ color: "#334155", margin: "2rem 0", display: "flex", alignItems: "center", gap: "0.75rem" }}>
+          {hasFilters ? (
+            <>
+              <span>No photos match these filters.</span>
+              <button
+                type="button"
+                className="pg-btn"
+                onClick={() => setSearchFilters({})}
+                style={{
+                  padding: "0.35rem 0.75rem",
+                  backgroundColor: "#ffffff",
+                  border: "1px solid #cbd5e1",
+                  borderRadius: "4px",
+                  cursor: "pointer",
+                }}
+              >
+                Clear filters
+              </button>
+            </>
+          ) : (
+            <span>
+              {filter.kind === "all"
+                ? "No photos yet. Add a folder and press Scan."
+                : "No supported photos in this folder yet."}
+            </span>
+          )}
+        </div>
       )}
 
       {safeTotal > 0 && (

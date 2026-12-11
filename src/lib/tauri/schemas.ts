@@ -157,9 +157,29 @@ export const RemoveRootPreviewSchema = z.object({
 
 export type RemoveRootPreview = z.infer<typeof RemoveRootPreviewSchema>;
 
+export const AssetQuerySchema = z.object({
+  rootId: z.string().optional(),
+  folderId: z.string().optional(),
+  text: z.string().optional(),
+  dateFrom: z.number().int().optional(),
+  dateTo: z.number().int().optional(),
+  sizeMin: z.number().int().nonnegative().optional(),
+  sizeMax: z.number().int().nonnegative().optional(),
+  minWidth: z.number().int().nonnegative().optional(),
+  minHeight: z.number().int().nonnegative().optional(),
+  orientation: z.enum(["landscape", "portrait", "square"]).optional(),
+  camera: z.string().optional(),
+  lens: z.string().optional(),
+  hasLocation: z.boolean().optional(),
+  favouriteOnly: z.boolean().optional(),
+});
+
+export type AssetQuery = z.infer<typeof AssetQuerySchema>;
+
 export const AssetFilterSchema = z.object({
   rootId: z.string().optional(),
   folderId: z.string().optional(),
+  filters: AssetQuerySchema.optional(),
 });
 
 export type AssetFilter = z.infer<typeof AssetFilterSchema>;
@@ -167,6 +187,7 @@ export type AssetFilter = z.infer<typeof AssetFilterSchema>;
 export const ListAssetsRequestSchema = z.object({
   rootId: z.string().optional(),
   folderId: z.string().optional(),
+  filters: AssetQuerySchema.optional(),
   cursor: z.string().optional(),
   offset: z.number().int().nonnegative().optional(),
   limit: z.number().int().positive().optional(),
@@ -310,3 +331,15 @@ export const FolderTreeNodeSchema = z.object({
 });
 
 export type FolderTreeNode = z.infer<typeof FolderTreeNodeSchema>;
+
+export const FilterOptionCountSchema = z.object({
+  value: z.string(),
+  count: z.number().int().nonnegative(),
+});
+
+export const FilterOptionsSchema = z.object({
+  cameras: z.array(FilterOptionCountSchema),
+  lenses: z.array(FilterOptionCountSchema),
+});
+
+export type FilterOptions = z.infer<typeof FilterOptionsSchema>;

@@ -146,6 +146,7 @@ runStep(
     "src/lib/tauri/thumbUrl.test.mjs",
     "src/lib/backgroundText.test.mjs",
     "src/lib/metadataText.test.mjs",
+    "src/lib/filterChips.test.mjs",
   ]
 );
 

@@ -380,6 +380,8 @@ pub async fn write_metadata_batch(
                 .execute(&mut *conn)
                 .await?;
         }
+
+        crate::database::search::refresh_search_row(&mut *conn, item.asset_id.as_str()).await?;
     }
 
     Ok(())

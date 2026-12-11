@@ -7,6 +7,7 @@ pub mod metadata;
 pub mod models;
 pub mod roots;
 pub mod scan;
+pub mod search;
 pub mod volumes;
 
 pub use assets::*;
@@ -18,6 +19,7 @@ pub use metadata::*;
 pub use models::*;
 pub use roots::*;
 pub use scan::*;
+pub use search::*;
 pub use volumes::*;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
@@ -1707,7 +1709,10 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 9, "9 migrations must be successfully applied");
+        assert_eq!(
+            count_row.0, 10,
+            "10 migrations must be successfully applied"
+        );
 
         // 2. Verify jobs table exists
         let table_row: Option<(String,)> = sqlx::query_as(
@@ -1923,7 +1928,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 9, "Migration 9 must be applied");
+        assert_eq!(count_row.0, 10, "Migration 10 must be applied");
 
         let table_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'derivatives';",
@@ -1946,6 +1951,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fts5_is_available_in_the_bundled_sqlite() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect("sqlite::memory:")
+            .await
+            .expect("in-memory sqlite");
+        sqlx::query(
+            "CREATE VIRTUAL TABLE fts_probe USING fts5(body, tokenize = 'unicode61 remove_diacritics 2');",
+        )
+        .execute(&pool)
+        .await
+        .expect("FTS5 must be available in bundled sqlite");
+        sqlx::query("INSERT INTO fts_probe(body) VALUES ('Café');")
+            .execute(&pool)
+            .await
+            .expect("insert");
+        let matched: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM fts_probe WHERE fts_probe MATCH '\"cafe\"*';")
+                .fetch_one(&pool)
+                .await
+                .expect("match");
+        assert_eq!(matched.0, 1);
+    }
+
+    #[tokio::test]
+    async fn migration_10_applies_and_guard_test_passes() {
+        let temp_dir = tempdir().expect("tempdir");
+        let db_path = temp_dir.path().join("migration_10.db");
+        let pool = init_pool(&db_path).await.expect("init_pool");
+        let mut conn = pool.acquire().await.expect("acquire");
+
+        let count_row: (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations WHERE success = 1;")
+                .fetch_one(&mut *conn)
+                .await
+                .expect("count migrations");
+        assert_eq!(count_row.0, 10, "Migration 10 must be applied");
+
+        let fts_exists: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'assets_fts';",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("check assets_fts");
+        assert_eq!(fts_exists.0, 1, "assets_fts virtual table must exist");
+
+        let trg_exists: (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name = 'trg_assets_fts_delete';",
+        )
+        .fetch_one(&mut *conn)
+        .await
+        .expect("check trg_assets_fts_delete");
+        assert_eq!(trg_exists.0, 1, "trg_assets_fts_delete trigger must exist");
+
+        assert_cascading_foreign_keys_have_leftmost_index(&pool).await;
+    }
+
+    #[tokio::test]
     async fn cache_migration_applies_and_guard_test_passes() {
         let temp_dir = tempdir().expect("tempdir");
         let db_path = temp_dir.path().join("cache_migration.db");
@@ -1957,7 +2020,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 9, "Migration 9 must be applied");
+        assert_eq!(count_row.0, 10, "Migration 10 must be applied");
 
         let idx_exists: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_derivatives_last_used';",
@@ -1991,7 +2054,7 @@ mod tests {
                 .fetch_one(&mut *conn)
                 .await
                 .expect("count migrations");
-        assert_eq!(count_row.0, 9, "Migration 9 must be applied");
+        assert_eq!(count_row.0, 10, "Migration 10 must be applied");
 
         for table in ["asset_metadata", "asset_metadata_dump"] {
             let table_exists: (i64,) = sqlx::query_as(

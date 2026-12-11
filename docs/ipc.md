@@ -185,3 +185,14 @@ Tagged discriminated union on the `kind` field:
 
 - **Triggers:** Metadata runs on startup (after the main window is shown), on a completed scan, and on manual "Try again" (`start_background_work`). A root coming back online is **not** a trigger (it runs at the next scan or startup).
 - **Fallback dates (D58, risk 113):** `dateTakenMs` stores wall-clock time as UTC; when falling back to `file_mtime`, the file modification instant sits in the same column (`dateTakenSource = "file_mtime"`).
+
+---
+
+## 8. Search & Filters Commands (TASK-3A Theme B)
+
+1. **`count_assets({ rootId?, folderId?, filters?: AssetQuery })`** / **`list_assets({ rootId?, folderId?, filters?: AssetQuery, cursor?, offset?, limit? })`**
+   - Extended with optional structured `filters` (`text`, `dateFrom`, `dateTo`, `sizeMin`, `sizeMax`, `minWidth`, `minHeight`, `orientation`, `camera`, `lens`, `hasLocation`, `favouriteOnly`). Legacy callers without `filters` remain unchanged.
+   - `text` uses FTS5 `unicode61 remove_diacritics 2` over filename, caption, camera/lens, and tags (words >= 2 chars, at most 8 words, quoted prefix `AND`).
+   - Chooses between OrderWalk (`idx_files_mtime` / `idx_files_folder_mtime`) and IndexDrivenFts (`LIMIT 2001` probe <= 2,000 matches) automatically.
+2. **`list_filter_options() -> Result<FilterOptionsDto, IpcError>`**
+   - Returns up to 200 distinct camera models and lens models ordered by visible asset count descending (`cameras`, `lenses`).

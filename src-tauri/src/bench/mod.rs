@@ -1113,6 +1113,7 @@ async fn bench_folder_pages() {
                                 AssetFilterDto {
                                     root_id: None,
                                     folder_id: Some("f_huge".to_string()),
+                                    ..Default::default()
                                 },
                             )
                             .await
@@ -1431,5 +1432,446 @@ async fn bench_metadata_queue_query() {
         first_batch_ms[14],
         first_batch_ms[28],
         status_ms[14],
+    );
+}
+
+#[tokio::test]
+#[ignore = "Diagnostic search shapes S1..S10 at 100k assets (3 repeats, 20s timeout per shape)"]
+async fn diag_search_shapes() {
+    run_search_shapes_impl(3, Some(20)).await;
+}
+
+#[tokio::test]
+#[ignore = "Search & filter shapes S1..S10 at 100k assets benchmark (TASK-3A B6)"]
+async fn bench_search_shapes() {
+    run_search_shapes_impl(30, Some(20)).await;
+}
+
+async fn run_search_shapes_impl(repeats: usize, per_shape_timeout_secs: Option<u64>) {
+    use crate::commands::{count_assets_impl, list_assets_impl, AssetQueryDto};
+    use crate::database::search::{
+        explain_list_query_plan, AssetQuery, BULK_INSERT_ASSETS_FTS_SELECT_SQL,
+    };
+    use std::io::Write;
+
+    let temp = tempdir().expect("tempdir");
+    let db_path = temp.path().join("bench_search_100k.db");
+    let pool = init_bench_pool(&db_path, SqliteBenchVariant::Mmap256).await;
+
+    sqlx::query(
+        "INSERT INTO library_roots (
+           id, label, path_display, path_native, status,
+           follow_symlinks, include_hidden, created_at_ms, updated_at_ms
+         ) VALUES ('r1', 'Bench', '/bench', X'2f62656e6368', 'active', 0, 0, 1000, 1000);",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO folders (
+           id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+         ) VALUES ('f_root', 'r1', NULL, '', '', X'', X'', 'present'),
+                  ('f_huge', 'r1', 'f_root', 'Huge', 'Huge', X'48756765', X'48756765', 'present'),
+                  ('f_sub', 'r1', 'f_huge', 'Sub', 'Huge/Sub', X'487567652f537562', X'487567652f537562', 'present');",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let total: i64 = 100_000;
+    let base_date: i64 = 1_400_000_000_000;
+    let one_year_ms: i64 = 31_536_000_000;
+
+    sqlx::query(
+        "WITH RECURSIVE cnt(x) AS (
+           SELECT 0 UNION ALL SELECT x + 1 FROM cnt WHERE x + 1 < ?
+         )
+         INSERT INTO files (
+           id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+           size_bytes, modified_at_ms, status, created_in_catalog_at_ms, updated_at_ms
+         )
+         SELECT printf('f_%06d', x), 'r1',
+                CASE WHEN x % 10 < 8 THEN (CASE WHEN x % 2 = 0 THEN 'f_huge' ELSE 'f_sub' END) ELSE 'f_root' END,
+                printf('IMG_%06d.jpg', x), 'jpg',
+                printf('IMG_%06d.jpg', x), CAST(printf('IMG_%06d.jpg', x) AS BLOB),
+                CAST(printf('IMG_%06d.jpg', x) AS BLOB),
+                500_000 + (x % 50) * 100_000,
+                1700000000000 + (x / 25) * 1000,
+                'present', 1000, 1000
+         FROM cnt;",
+    )
+    .bind(total)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "WITH RECURSIVE cnt(x) AS (
+           SELECT 0 UNION ALL SELECT x + 1 FROM cnt WHERE x + 1 < ?
+         )
+         INSERT INTO assets (
+           id, kind, primary_file_id, format, width, height, orientation,
+           date_taken_ms, camera_make, camera_model, lens_model,
+           latitude, longitude, is_favorite, status,
+           created_in_catalog_at_ms, updated_at_ms
+         )
+         SELECT printf('a_%06d', x), 'image', printf('f_%06d', x), 'jpeg',
+                CASE WHEN x % 2 = 0 THEN 4000 ELSE 3000 END,
+                CASE WHEN x % 2 = 0 THEN 3000 ELSE 4000 END,
+                CASE WHEN x % 4 = 0 THEN 6 ELSE 1 END,
+                ? + (x % 10) * ?,
+                'Brand',
+                CASE
+                  WHEN x % 20 = 0 THEN 'CamRare5Pct'
+                  ELSE printf('CamCommon_%d', (x % 7))
+                END,
+                printf('Lens_%d', x % 5),
+                CASE WHEN x % 10 = 0 THEN 28.6139 ELSE NULL END,
+                CASE WHEN x % 10 = 0 THEN 77.2090 ELSE NULL END,
+                CASE WHEN x < 1000 THEN 1 ELSE 0 END,
+                'present', 1000, 1000
+         FROM cnt;",
+    )
+    .bind(total)
+    .bind(base_date)
+    .bind(one_year_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Put rare keyword in caption for ~50 assets evenly spread across the timeline (2,000 apart).
+    sqlx::query(
+        "INSERT INTO asset_metadata (
+           asset_id, extraction_status, error_code, metadata_version, extracted_at_ms,
+           source_size_bytes, source_modified_at_ms, source_name, caption, truncated
+         )
+         SELECT a.id, 'success', NULL, 1, 2000, f.size_bytes, f.modified_at_ms, f.name,
+                CASE WHEN (CAST(substr(a.id, 3) AS INTEGER) % 2000) = 0 THEN 'rarebeacon sunset' ELSE NULL END,
+                0
+         FROM assets a JOIN files f ON a.primary_file_id = f.id;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(BULK_INSERT_ASSETS_FTS_SELECT_SQL)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let shapes: [(&str, AssetQueryDto); 10] = [
+        (
+            "S1_text_nearly_all",
+            AssetQueryDto {
+                text: Some("img".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "S2_text_50",
+            AssetQueryDto {
+                text: Some("rarebeacon".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "S3_one_year",
+            AssetQueryDto {
+                date_from: Some(base_date),
+                date_to: Some(base_date + one_year_ms - 1),
+                ..Default::default()
+            },
+        ),
+        (
+            "S4_camera_5pct",
+            AssetQueryDto {
+                camera: Some("CamRare5Pct".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "S5_favourites_1000",
+            AssetQueryDto {
+                favourite_only: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "S6_has_location",
+            AssetQueryDto {
+                has_location: Some(true),
+                ..Default::default()
+            },
+        ),
+        (
+            "S7_portrait",
+            AssetQueryDto {
+                orientation: Some("portrait".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "S8_rare_text_year",
+            AssetQueryDto {
+                text: Some("rarebeacon".into()),
+                date_from: Some(base_date),
+                date_to: Some(base_date + 2 * one_year_ms),
+                ..Default::default()
+            },
+        ),
+        (
+            "S9_year_camera_huge_folder",
+            AssetQueryDto {
+                folder_id: Some("f_huge".into()),
+                date_from: Some(base_date),
+                date_to: Some(base_date + one_year_ms - 1),
+                camera: Some("CamRare5Pct".into()),
+                ..Default::default()
+            },
+        ),
+        (
+            "S10_size_range",
+            AssetQueryDto {
+                size_min: Some(1_000_000),
+                size_max: Some(2_000_000),
+                ..Default::default()
+            },
+        ),
+    ];
+
+    let only_shape = std::env::var("PM_BENCH_SHAPE").ok();
+    for (name, dto) in shapes {
+        if let Some(ref target) = only_shape {
+            if name != target {
+                continue;
+            }
+        }
+        let validated = crate::commands::validate_asset_query(None, None, Some(dto.clone()))
+            .expect("validate bench query");
+        let mut conn = pool.acquire().await.unwrap();
+        let (family, plan_details) = explain_list_query_plan(&mut conn, &validated)
+            .await
+            .expect("explain");
+        drop(conn);
+
+        let total_future = async {
+            let total_matches = count_assets_impl(
+                &pool,
+                AssetFilterDto {
+                    filters: Some(dto.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("count");
+            let mid_offset = (total_matches / 2 - 100).max(0);
+
+            let mut page1_ms = Vec::with_capacity(repeats);
+            let mut mid_ms = Vec::with_capacity(repeats);
+            let mut cnt_ms = Vec::with_capacity(repeats);
+
+            for _ in 0..repeats {
+                let t0 = Instant::now();
+                let p1 = list_assets_impl(
+                    &pool,
+                    ListAssetsRequestDto {
+                        filters: Some(dto.clone()),
+                        offset: Some(0),
+                        limit: Some(200),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("p1");
+                assert!(!p1.items.is_empty() || total_matches == 0);
+                page1_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+                let t1 = Instant::now();
+                let _pm = list_assets_impl(
+                    &pool,
+                    ListAssetsRequestDto {
+                        filters: Some(dto.clone()),
+                        offset: Some(mid_offset),
+                        limit: Some(200),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("mid");
+                mid_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+
+                let t2 = Instant::now();
+                let c = count_assets_impl(
+                    &pool,
+                    AssetFilterDto {
+                        filters: Some(dto.clone()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("count");
+                assert_eq!(c, total_matches);
+                cnt_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            page1_ms.sort_by(|a, b| a.total_cmp(b));
+            mid_ms.sort_by(|a, b| a.total_cmp(b));
+            cnt_ms.sort_by(|a, b| a.total_cmp(b));
+
+            let p50_idx = (repeats - 1) / 2;
+            let p95_idx = ((repeats as f64) * 0.95).floor() as usize;
+            let p95_idx = p95_idx.min(repeats - 1);
+
+            println!(
+                "BENCH search shape={name} family={family:?} total={total_matches} page1_p50_ms={:.3} page1_p95_ms={:.3} mid_p50_ms={:.3} mid_p95_ms={:.3} count_p50_ms={:.3} count_p95_ms={:.3} plan=\"{}\"",
+                page1_ms[p50_idx],
+                page1_ms[p95_idx],
+                mid_ms[p50_idx],
+                mid_ms[p95_idx],
+                cnt_ms[p50_idx],
+                cnt_ms[p95_idx],
+                plan_details.join(" | "),
+            );
+        };
+
+        if let Some(secs) = per_shape_timeout_secs {
+            if tokio::time::timeout(std::time::Duration::from_secs(secs), total_future)
+                .await
+                .is_err()
+            {
+                println!(
+                    "BENCH search shape={name} family={family:?} TIMED_OUT_AFTER={secs}s plan=\"{}\"",
+                    plan_details.join(" | "),
+                );
+            }
+        } else {
+            total_future.await;
+        }
+        let _ = std::io::stdout().flush();
+        let _ = std::mem::size_of::<AssetQuery>();
+    }
+}
+
+#[tokio::test]
+async fn remove_root_with_search_rows_at_62k() {
+    use crate::database::search::BULK_INSERT_ASSETS_FTS_SELECT_SQL;
+    use crate::domain::RootId;
+    use crate::library::roots::remove_root;
+
+    let temp = tempdir().expect("tempdir");
+    let db_path = temp.path().join("remove_62k_fts.db");
+    let pool = init_bench_pool(&db_path, SqliteBenchVariant::Mmap256).await;
+
+    let root_id = RootId::from("r_62k");
+    sqlx::query(
+        "INSERT INTO library_roots (
+           id, label, path_display, path_native, status,
+           follow_symlinks, include_hidden, created_at_ms, updated_at_ms
+         ) VALUES (?, 'Remove62k', '/remove62k', X'2f7236326b', 'active', 0, 0, 1000, 1000);",
+    )
+    .bind(root_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO folders (
+           id, root_id, parent_id, name, rel_path_display, rel_path_native, path_key, status
+         ) VALUES ('f_root_62k', ?, NULL, '', '', X'', X'', 'present');",
+    )
+    .bind(root_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let total: i64 = 62_000;
+    sqlx::query(
+        "WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM cnt WHERE x + 1 < ?)
+         INSERT INTO files (
+           id, root_id, folder_id, name, extension, rel_path_display, rel_path_native, path_key,
+           size_bytes, modified_at_ms, status, created_in_catalog_at_ms, updated_at_ms
+         )
+         SELECT printf('f_%05d', x), ?, 'f_root_62k', printf('IMG_%05d.jpg', x), 'jpg',
+                printf('IMG_%05d.jpg', x), CAST(printf('IMG_%05d.jpg', x) AS BLOB),
+                CAST(printf('IMG_%05d.jpg', x) AS BLOB), 2048, 1700000000000 + x, 'present', 1000, 1000
+         FROM cnt;",
+    )
+    .bind(total)
+    .bind(root_id.as_str())
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM cnt WHERE x + 1 < ?)
+         INSERT INTO assets (
+           id, kind, primary_file_id, format, is_favorite, status, created_in_catalog_at_ms, updated_at_ms
+         )
+         SELECT printf('a_%05d', x), 'image', printf('f_%05d', x), 'jpeg', 0, 'present', 1000, 1000
+         FROM cnt;",
+    )
+    .bind(total)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "WITH RECURSIVE cnt(x) AS (SELECT 0 UNION ALL SELECT x + 1 FROM cnt WHERE x + 1 < ?)
+         INSERT INTO asset_files (asset_id, file_id, role)
+         SELECT printf('a_%05d', x), printf('f_%05d', x), 'primary'
+         FROM cnt;",
+    )
+    .bind(total)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO asset_metadata (
+           asset_id, extraction_status, error_code, metadata_version, extracted_at_ms,
+           source_size_bytes, source_modified_at_ms, source_name, caption, truncated
+         )
+         SELECT a.id, 'success', NULL, 1, 2000, f.size_bytes, f.modified_at_ms, f.name, 'Vacation shot', 0
+         FROM assets a JOIN files f ON a.primary_file_id = f.id;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO asset_metadata_dump (asset_id, exif_json, iptc_json, xmp_json)
+         SELECT id, '{\"EXIF:Make\":\"Canon\"}', NULL, NULL FROM assets;",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    sqlx::query(BULK_INSERT_ASSETS_FTS_SELECT_SQL)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let t0 = Instant::now();
+    remove_root(&pool, &root_id, total)
+        .await
+        .expect("remove_root 62k");
+    let elapsed = t0.elapsed();
+
+    for (tbl, expected) in [
+        ("files", 0i64),
+        ("assets", 0),
+        ("asset_metadata", 0),
+        ("asset_metadata_dump", 0),
+        ("assets_fts", 0),
+    ] {
+        let sql = format!("SELECT COUNT(*) FROM {tbl};");
+        let cnt: (i64,) = sqlx::query_as(&sql).fetch_one(&pool).await.unwrap();
+        assert_eq!(cnt.0, expected, "{tbl} must be empty after remove_root");
+    }
+
+    println!(
+        "BENCH remove_root_62k_with_fts elapsed_ms={} elapsed_s={:.3}",
+        elapsed.as_millis(),
+        elapsed.as_secs_f64()
     );
 }
