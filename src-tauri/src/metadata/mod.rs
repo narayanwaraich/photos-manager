@@ -428,6 +428,10 @@ impl ExifToolAdapter {
         }
     }
 
+    fn format_exec_failure_log(code: Option<i32>, stderr_bytes_len: usize) -> String {
+        format!("exiftool execution failed (status={code:?}, stderr_bytes={stderr_bytes_len})")
+    }
+
     /// Extract metadata for a single file using ExifTool invoked WITHOUT A SHELL.
     /// Strictly passes arguments as an array to `tokio::process::Command`, enforces
     /// a process-wide concurrency limit of 2, drains stderr concurrently into a
@@ -444,12 +448,10 @@ impl ExifToolAdapter {
 
         if !status.success() && stdout_bytes.is_empty() {
             if !stderr_bytes.is_empty() {
-                // Keep stderr text inside adapter logs only; never expose in MetadataError Display.
-                let err_preview = String::from_utf8_lossy(&stderr_bytes);
+                // Log only exit code and byte length; stderr may carry paths or sensitive fields.
                 eprintln!(
-                    "exiftool execution failed (status={:?}): {}",
-                    status.code(),
-                    err_preview.trim()
+                    "{}",
+                    Self::format_exec_failure_log(status.code(), stderr_bytes.len())
                 );
             }
             return Err(MetadataError::ExecutionFailed {
@@ -1072,6 +1074,35 @@ fn main() {
         assert!(!display.contains("SECRET_STDERR_TOKEN_ABC"));
         assert!(!display.contains("secret_album_dir_999"));
         assert!(!display.contains("private.jpg"));
+    }
+
+    #[tokio::test]
+    async fn stderr_failure_log_omits_stderr_text_and_path() {
+        let temp_dir = tempdir().expect("tempdir");
+        let secret_file = temp_dir.path().join("private_f2_target.jpg");
+        std::fs::write(&secret_file, b"dummy").expect("write target");
+
+        let token = "UNIQUE_STDERR_F2_TOKEN_8472";
+        let fake_src = format!(
+            "use std::io::Write;\nfn main() {{\n    let mut err = std::io::stderr().lock();\n    writeln!(err, \"{token} /Users/alice/private_f2_target.jpg\").unwrap();\n    std::process::exit(3);\n}}\n"
+        );
+        let fake_exe = compile_native_fake(temp_dir.path(), "fake_fail_stderr_f2", &fake_src);
+        let adapter = ExifToolAdapter::with_executable(fake_exe);
+        let err = adapter
+            .extract_metadata(&secret_file, Some(Duration::from_secs(5)))
+            .await
+            .expect_err("non-zero exit with empty stdout must fail");
+        assert!(matches!(
+            err,
+            MetadataError::ExecutionFailed { code: Some(3) }
+        ));
+        assert!(!err.to_string().contains(token));
+
+        let log_line = ExifToolAdapter::format_exec_failure_log(Some(3), token.len() + 34);
+        assert!(log_line.contains("status=Some(3)"), "{log_line}");
+        assert!(log_line.contains("stderr_bytes="), "{log_line}");
+        assert!(!log_line.contains(token), "{log_line}");
+        assert!(!log_line.contains("private_f2_target.jpg"), "{log_line}");
     }
 
     #[tokio::test]
