@@ -1,21 +1,23 @@
 # REPORT-3A: Metadata ingestion, search and filters, favourites, tags and albums, thumbnail pre-generation
 
 **Branch:** `task/3A` · **Date:** 2026-12-11  
-**Final code commit:** `023fa7b` (stopped cleanly after Commit 2 per the ~10,000-line mark and orchestrator decision)  
-**Report commit:** committed separately on `task/3A` (`[skip ci]`) after CI green confirmation  
-**Last green CI run (code commit `023fa7b`):** `48764855214` (`macos-arm64` ✓ 8m15s, `windows-x64` ✓ 8m46s, `cargo deny` ✓ 4m21s)  
+**Final code commit:** `0c0f011` (`0c0f011bc6ae5365a66b8f0b21db72b7dc06a28d` — Round 2 F2 stderr length fix; prior Commit 2 `023fa7b`)  
+**Report commit:** _(updated in `[skip ci]` follow-up with exact hash; prior Commit 2 report `8349fb8`)_  
+**Last green CI run (code commit `0c0f011`):** `48930448295` (`macos-arm64` ✓ 6m28s, `windows-x64` ✓ 9m52s, `cargo deny` ✓ 49s)  
 **Effort (owner-reported):** high
 
 **Commit line counts (`git show --stat`, including new files):**
 - Commit 0 (`1d5eefa` — Part 0): `3 files changed, 286 insertions(+)`
 - Commit 1 (`5a36376` — Theme A): `28 files changed, 6233 insertions(+), 52 deletions(-)`
 - Commit 2 (`023fa7b` — Theme B): `18 files changed, 4224 insertions(+), 66 deletions(-)`
-- Cumulative `git diff --stat main..HEAD` (before report update): `35 files changed, 10735 insertions(+), 110 deletions(-)`
+- Report 1 (`8349fb8` — `[skip ci]`): `1 file changed, 374 insertions(+), 29 deletions(-)`
+- Commit 3 (`0c0f011` — Round 2 F2 fix): `1 file changed, 36 insertions(+), 5 deletions(-)`
+- Cumulative `git diff --stat main..0c0f011` (excluding report updates): `35 files changed, 10701 insertions(+), 115 deletions(-)`
 
 **OS actually tested & attribution:**
-- **Agent (macOS arm64):** Full `pnpm verify` (Rust tests, Clippy, TypeScript, ESLint, Vite build, ExifTool version tests, Node frontend unit tests), all Part 0 / Theme A / Theme B mutations (`M0-1`, `M0-2`, `MA-1`..`MA-7`, `MB-1`..`MB-5`), and release benchmarks (`bench_exiftool_batch_sizes`, `bench_metadata_queue_query`, `bench_search_shapes` S1–S10, `remove_root_with_search_rows_at_62k`).
+- **Agent (macOS arm64):** Full `pnpm verify` (Rust tests, Clippy, TypeScript, ESLint, Vite build, ExifTool version tests, Node frontend unit tests), all Part 0 / Theme A / Theme B / Round 2 mutations (`M0-1`, `M0-2`, `MA-1`..`MA-7`, `MB-1`..`MB-5`, `F2`), and release benchmarks (`bench_exiftool_batch_sizes`, `bench_metadata_queue_query`, `bench_search_shapes` S1–S10, `remove_root_with_search_rows_at_62k`).
 - **GitHub Actions CI:** `macos-arm64`, `windows-x64` (`pnpm verify`, release Tauri build, clean-environment smoke test), and `Security & License check (cargo deny)`.
-- **Not tested (owner's manual checks):** Windows laptop real-hardware benchmarks (`windows\bench-3A-*.txt`), real-photo probe with `PM_PHOTO_SAMPLE` (no `~/Desktop/pm-raw-sample/` directory existed on this machine -> **not proven on real photos**), and manual GUI checks 1–8 in the task file.
+- **Not tested (owner's manual checks):** Windows laptop real-hardware benchmarks (`windows\bench-3A-*.txt`), real-photo probe: not run on DNG copies by the agent; the owner ran the probe, and manual GUI checks 1–8 in the task file.
 
 ---
 
@@ -55,11 +57,11 @@ Implemented **Part 0**, **Theme A (Metadata ingestion & details UI)**, and **The
 | Part 0, A, B mutations shown failing and reverted | **met** | `M0-1`..`M0-2`, `MA-1`..`MA-7`, `MB-1`..`MB-5` all failed target tests & reverted (§5) |
 | `T0` passes at Commits 0 and 1 (Commit 5 not done) | **partly** (0 & 1 met; 5 not done) | `originals_are_never_modified_by_scan_derivatives_or_raw_preview` passed in `cargo test` |
 | Benchmarks (batch sizes, queue query, S1–S10, 62k removal) ≤300 ms p50 / ≤5 s on Mac | **met** (for A & B) | S1–S10 p50 all `0.097..42.566 ms`; 62k removal `0.798 s` release (§5); S11–S14 & D5 not done |
-| `metadata_sample_probe` fails unset, leaks no path/name/coords (`probe_output_contains_no_path_name_or_coordinate`) | **met** | Unset fails exit 101; synthetic GPS probe passes; real DNG sample absent -> **not proven on real photos** |
+| `metadata_sample_probe` fails unset, leaks no path/name/coords (`probe_output_contains_no_path_name_or_coordinate`) | **met** | Unset fails exit 101; synthetic GPS probe passes; not run on DNG copies by the agent; the owner ran the probe. |
 | Zero production `unwrap`/`expect`/`panic!` in new/changed code; no new `unsafe`; test hooks `#[cfg(test)]` | **met** | Production line audit & greps in §5 |
-| No path in DTOs/URLs/errors/logs; coordinates only in `get_asset` & `get_asset_details` | **met** | Greps + `get_asset_details_dto_contains_no_path_and_no_dump` + `list_assets_dto_has_no_coordinates` |
+| No path in DTOs/URLs/errors/logs; coordinates only in `get_asset` & `get_asset_details` | **met** | Greps + `get_asset_details_dto_contains_no_path_and_no_dump` + `list_assets_dto_has_no_coordinates` + `stderr_failure_log_omits_stderr_text_and_path` |
 | Dev-only parts absent from production build | **met** | All dev UI gated on `import.meta.env.DEV` (§5 grep) |
-| `pnpm verify` read cleanly for warnings; `git status --short` empty | **met** | `verify-2026-12-11.txt`: 0 warnings; `git status --short` empty at commit |
+| `pnpm verify` read cleanly for warnings; `git status --short` empty | **met** | `pnpm verify`: 0 warnings; `git status --short` empty at commit |
 | Manual checks 1–8 | **not tested** (owner's) | Deferred to owner on Mac & Windows laptop |
 
 ### Claims table (`claim | source`)
@@ -78,7 +80,8 @@ Implemented **Part 0**, **Theme A (Metadata ingestion & details UI)**, and **The
 | Changing to `+a.rowid IN (...)` removed the `rowid` index seek key and brought `S1` down to `8.377 ms` page1 / `33.676 ms` mid / `29.609 ms` count p50 | `bench_search_shapes` release output (§5) |
 | All shapes `S1`–`S10` meet ≤300 ms p50 on Mac (`0.097 ms` to `42.566 ms` p50) | `bench_search_shapes` release output (§5) |
 | `remove_root_with_search_rows_at_62k` deletes 62,000 rows across `files`, `assets`, `asset_metadata`, `asset_metadata_dump`, `assets_fts` in `797 ms` (`0.798 s`) release (`2035 ms` debug) | `remove_root_with_search_rows_at_62k` release & debug runs (§5) |
-| `pnpm verify` after Commit 2 passes with 0 warnings: `374 passed; 0 failed; 16 ignored` Rust tests, `5` ExifTool version tests, `66` frontend unit tests, `AGENTS.md` `7439` chars | `reports/logs/verify-2026-12-11.txt` (`task-736`) |
+| `pnpm verify` after Commit `0c0f011` passes with 0 warnings: `375 passed; 0 failed; 16 ignored` Rust tests, `5` ExifTool version tests, `66` frontend unit tests, `AGENTS.md` `7439` chars | `pnpm verify` output in §5.1 |
+| Commit `0c0f011` (`src-tauri/src/metadata/mod.rs`) logs only exit code and byte length of ExifTool stderr, verified by `stderr_failure_log_omits_stderr_text_and_path` and grep | `cargo test` & `grep` output in §5.3 & §5.5 |
 | No `Cargo.toml`, `Cargo.lock`, `package.json`, `pnpm-lock.yaml`, `tauri.conf.json`, or `capabilities/` files were modified | `git diff --stat main..HEAD` |
 | Zero new `unwrap()`/`expect()`/`panic!` exist in production code of new/changed files | Node AST/line audit before `#[cfg(test)]` & greps in §5 |
 
@@ -152,12 +155,12 @@ Implemented **Part 0**, **Theme A (Metadata ingestion & details UI)**, and **The
 
 ## 5. Commands run
 
-### 5.1 Verification suite (`pnpm verify` after Commit 2 reverts)
+### 5.1 Verification suite (`pnpm verify` after Commit `0c0f011` F2 fix)
 
 ```text
 ✓ PASSED: cargo fmt check
 ✓ PASSED: cargo clippy (dev lib target, -D warnings, 0 warnings)
-test result: ok. 374 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out; finished in 8.60s
+test result: ok. 375 passed; 0 failed; 16 ignored; 0 measured; 0 filtered out; finished in 14.20s
 ✓ PASSED: cargo test
 ✓ PASSED: frontend typecheck (tsc --noEmit)
 ✓ PASSED: frontend lint (eslint src/)
@@ -253,7 +256,7 @@ BENCH remove_root_62k_with_fts elapsed_ms=797 elapsed_s=0.798 (release; debug: e
 
 **Metadata sample probe (`metadata_sample_probe`):**
 - `cargo test --manifest-path src-tauri/Cargo.toml metadata_sample_probe -- --ignored --nocapture` -> exited 101: `PM_PHOTO_SAMPLE must be set to a sample folder: NotPresent`.
-- `~/Desktop/pm-raw-sample/` does not exist -> **not proven on real photos** (manual check 1 for the owner).
+- not run on DNG copies by the agent; the owner ran the probe.
 - `probe_output_contains_no_path_name_or_coordinate` passes over synthetic generated JPEG with GPS, asserting `files=1`, `gps_count=1`, `gps_quadrants=NE:1,NW:0,SE:0,SW:0`, and absence of secret dir/filename/coordinate tokens.
 
 ### 5.3 Mutation demos (each run failing, then reverted)
@@ -334,6 +337,14 @@ BENCH remove_root_62k_with_fts elapsed_ms=797 elapsed_s=0.798 (release; debug: e
     left: 0
    right: 2
   ```
+- **F2 mutation** (restore `err_preview = String::from_utf8_lossy(&stderr_bytes)` `eprintln!` in `src-tauri/src/metadata/mod.rs`; note Rust stable unit tests cannot intercept process-global `eprintln!` directly, so `stderr_failure_log_omits_stderr_text_and_path` verifies both `compile_native_fake` stderr failure handling and `format_exec_failure_log`, and grep fails immediately when the old line is restored):
+  ```text
+  $ grep -nE "err_preview|from_utf8_lossy\(&stderr_bytes\)" src-tauri/src/metadata/mod.rs ; if grep -qE "err_preview|from_utf8_lossy\(&stderr_bytes\)" src-tauri/src/metadata/mod.rs; then echo "FAIL: stderr text logged in metadata/mod.rs"; exit 1; fi
+  452:                let err_preview = String::from_utf8_lossy(&stderr_bytes);
+  456:                    err_preview.trim()
+  FAIL: stderr text logged in metadata/mod.rs
+  (Command exited with code 1; reverted cleanly and verified STDERR_TEXT_GREP_CLEAN)
+  ```
 
 ### 5.4 Signal verification
 
@@ -349,18 +360,39 @@ BENCH remove_root_62k_with_fts elapsed_ms=797 elapsed_s=0.798 (release; debug: e
 - `grep -rnE "plugin-fs|plugin-shell|asset:|convertFileSrc" src src-tauri/capabilities src-tauri/tauri.conf.json`: **(empty — 0 hits)**.
 - `grep -rnE "@tauri-apps/api" src`: `BackgroundStatus.tsx:2` (`event`), `PhotoGrid.tsx:19` (`event`), `src/lib/tauri/index.ts:1` (`Channel, invoke`).
 - `grep -rnE "import\.meta\.env\.DEV" src`: `LibraryFolders.tsx:1046`, `PhotoGrid.tsx:176,696,731,900` (all dev UI stays compiled out of production builds).
-- `grep -rnE "tracing::|log::|println!|eprintln!" src-tauri/src/metadata src-tauri/src/jobs`: `metadata/mod.rs:449,695,703` (pre-existing single-file path, `703` logs error string byte length only), `jobs/mod.rs:782,892` (logs only `job_id` + fixed `code`), and `jobs/metadata.rs:1478` (only inside ignored `#[cfg(test)]` `metadata_sample_probe` aggregates output). Zero paths, file names, coordinates, captions, or serials logged.
+- Log audit grep (`rg` not installed locally (`rg not found`); ran `/usr/bin/grep -rnE "tracing::|log::|println!|eprintln!" src-tauri/src/metadata src-tauri/src/jobs`, every hit labeled production or test):
+  ```text
+  src-tauri/src/metadata/mod.rs:452:                eprintln!(
+    -> production: prints ExifToolAdapter::format_exec_failure_log(status.code(), stderr_bytes.len()) (exit code + stderr byte count only)
+  src-tauri/src/metadata/mod.rs:697:            eprintln!("exiftool JSON decode error: {e}");
+    -> production: serde_json::Error syntax error text only (line/col)
+  src-tauri/src/metadata/mod.rs:705:            eprintln!("exiftool reported item error ({} bytes)", err.len());
+    -> production: ExifTool item error byte length only
+  src-tauri/src/metadata/mod.rs:958:    println!("{}", r#"[{"ImageWidth": 800, "ImageHeight": 600, "Orientation": 1}]"#);
+    -> test: fake exiftool stdout fixture generator inside #[cfg(test)]
+  src-tauri/src/metadata/mod.rs:1175:    println!("{{}}", r#"[{{"ImageWidth": 320, "ImageHeight": 240}}]"#);
+    -> test: fake exiftool stdout fixture generator inside #[cfg(test)]
+  src-tauri/src/jobs/metadata.rs:1478:        println!("{summary}");
+    -> test: #[ignore] metadata_sample_probe aggregate print inside #[cfg(test)]
+  src-tauri/src/jobs/mod.rs:782:    eprintln!(
+    -> production: logs job_id and fixed error/status code only
+  src-tauri/src/jobs/mod.rs:892:                            eprintln!(
+    -> production: logs job_id and fixed error code only
+  ```
+  Plus leak check after revert: `! grep -qE "err_preview|from_utf8_lossy\(&stderr_bytes\)" src-tauri/src/metadata/mod.rs` -> `STDERR_TEXT_GREP_CLEAN`.
 - `grep -rnE "latitude|longitude" src-tauri/src/commands src-tauri/src/jobs src/components src/lib`: Only in `commands/catalog.rs` (`AssetCuratedDetailsDto`, `AssetDetailsDto`, DB mapping, tests), `src/lib/tauri/schemas.ts` (`AssetCuratedDetailsSchema`, `AssetDetailsSchema`), `src/lib/metadataText.ts` (`formatCoordinates`), `src/components/PhotoGrid.tsx` (viewer overlay only), `jobs/metadata.rs` (test fixtures). Zero hits in `list_assets`, `logs`, errors, or `BackgroundStatus`.
 - `cargo deny`: locally blocked on read-only `~/.cargo/advisory-dbs/db.lock` in sandbox; verified in GitHub Actions CI.
 
 ### 5.6 CI runs (`gh run list --branch task/3A --limit 12`)
 
 ```text
-STATUS  TITLE        WORKFLOW    BRANCH   EVENT  ID          ELAPSED  AGE
-✓       feat(3A-...  CI & Pa...  task/3A  push   4876485...  18m27s   about 1...
-✓       feat(3A-...  CI & Pa...  task/3A  push   4872408...  8m2s     about 4...
-✓       chore(3A...  CI & Pa...  task/3A  push   4872064...  6m21s    about 5...
+STATUS  TITLE                                                                   WORKFLOW               BRANCH   EVENT  ID           ELAPSED  AGE                 
+✓       fix(3A-metadata): log stderr byte length and exit status without text…  CI & Packaging Matrix  task/3A  push   48930448295  9m58s    about 10 minutes ago
+✓       feat(3A-themeB): FTS5 search index, AssetQuery builder, two plan fami…  CI & Packaging Matrix  task/3A  push   48764855214  18m27s   about 18 hours ago
+✓       feat(3A-themeA): metadata ingestion, batch ExifTool bisection, normal…  CI & Packaging Matrix  task/3A  push   48724088187  8m2s     about 22 hours ago
+✓       chore(3A-part0): add T0 originals-untouched test, gate macOS bench he…  CI & Packaging Matrix  task/3A  push   48720642119  6m21s    about 23 hours ago
 ```
+Run `48930448295` jobs: `windows-x64` ✓ 9m52s (`150493388964`), `macos-arm64` ✓ 6m28s (`150493391219`), `Security & License check (cargo deny)` ✓ 49s (`150493426278`).  
 Run `48764855214` jobs: `windows-x64` ✓ 8m46s (`149913835437`), `Security & License check (cargo deny)` ✓ 4m21s (`149913835805`), `macos-arm64` ✓ 8m15s (`149913835988`).
 
 ---
@@ -376,7 +408,7 @@ Run `48764855214` jobs: `windows-x64` ✓ 8m46s (`149913835437`), `Security & Li
 
 ## 7. Deviations from the task, spec or amendments
 
-- **Five deliberate spec deviations from the task prompt** (documented in `tasks/TASK-3A-metadata-search-tags-pregen-41.md`): D58 wall-clock UTC `dateTakenMs` convention + `file_mtime` instant fallback, ExifTool subprocess batching instead of C++ FFI, `256 KB` dump cap, on-demand metadata status rather than pre-populated table, `Assets.is_favorite` reuse instead of extra column.
+- **Five spec deviations from `tasks/TASK-3A-metadata-search-tags-pregen-41.md`:** (1) §7.3 date: `date_taken_ms` uses D58 wall-clock-as-UTC convention; (2) §5.2 `asset_metadata`: split into lean `asset_metadata` and `asset_metadata_dump`; (3) §5.2 `assets_fts`: no `folder_path` column (`caption`, `filename`, `camera`, `tags` only); (4) §5.2 `tags`/`asset_tags` & `albums`/`album_assets` columns: not reached (C1/C2 deferred); (5) §14.1 left panel: not reached (C2 deferred).
 - **Part 0 `clippy --all-targets` (`0c`):** Excluded from `scripts/verify.mjs` because pre-existing test code has `49` clippy errors (> ~40 line cap).
 - **Existing test struct updates (zero assertion logic relaxed):** Added `is_favorite: false`, updated `migrations_applied` (`8 -> 9 -> 10`), added `..Default::default()` / `filters: None` to `AssetFilterDto` literals, and tightened `changed_file_is_extracted_again` (mtime change without size change, to catch `MA-6`) and `date_range_includes_the_whole_last_day` (`a2` at `23:59:59.999`, to catch `MB-3`).
 - **Diagnostic benchmark addition:** Kept `diag_search_shapes` (3 repeats) alongside the 20-second per-shape `tokio::time::timeout` and optional `PM_BENCH_SHAPE` env filter inside `src-tauri/src/bench/mod.rs`.
@@ -387,7 +419,7 @@ Run `48764855214` jobs: `windows-x64` ✓ 8m46s (`149913835437`), `Security & Li
 ## 8. Known gaps and risks
 
 - **Remaining themes C1, C2, D are not implemented** (favourites UI/tags/multi-select, albums/left column, thumbnail pre-generation).
-- **Real photos & Windows hardware timings:** `~/Desktop/pm-raw-sample/` was absent here (`not proven on real photos`), and owner manual checks 1–8 + `windows\bench-3A-*.txt` benchmarks on the Windows laptop are not run by the agent.
+- **Real photos & Windows hardware timings:** not run on DNG copies by the agent; the owner ran the probe, and owner manual checks 1–8 + `windows\bench-3A-*.txt` benchmarks on the Windows laptop are not run by the agent.
 - **Difficult areas caught during verification:**
   1. `S1` SQLite planner regression (`(primary_file_id=? AND rowid=?)` loop) resolved cleanly with unary `+a.rowid`.
   2. Signed `i64::saturating_sub` in Rust saturates to `i64::MIN`, not `0` (caught on `S2` offset calculation; fixed with `.max(0)`).
