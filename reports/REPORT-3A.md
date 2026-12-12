@@ -2,7 +2,7 @@
 
 **Branch:** `task/3A` · **Date:** 2026-12-11  
 **Final code commit:** `0c0f011` (`0c0f011bc6ae5365a66b8f0b21db72b7dc06a28d` — Round 2 F2 stderr length fix; prior Commit 2 `023fa7b`)  
-**Report commit:** _(updated in `[skip ci]` follow-up with exact hash; prior Commit 2 report `8349fb8`)_  
+**Report commit:** `bb47839` (`bb478390fd8944e82b528d9010d9f90c60d0fddc`, with follow-up `[skip ci]` commit recording this hash; prior `8349fb8`)  
 **Last green CI run (code commit `0c0f011`):** `48930448295` (`macos-arm64` ✓ 6m28s, `windows-x64` ✓ 9m52s, `cargo deny` ✓ 49s)  
 **Effort (owner-reported):** high
 
