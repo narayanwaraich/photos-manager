@@ -1,6 +1,6 @@
 # Photos Manager — Product and Technical Specification
 
-**Version:** 2.1.8 (merged rewrite, updated after Phase 0 findings, TASK-0B2, TASK-1A, TASK-1B, TASK-1C, TASK-1D, TASK-1E, TASK-1F and TASK-1G) · **Date:** 2026-11-28
+**Version:** 2.1.9 (merged rewrite, updated after Phase 0 findings, TASK-0B2, TASK-1A to TASK-1G; §5.2 and §7.3 amended for TASK-3A Part 0, A and B) · **Date:** 2026-12-12
 **Targets:** Windows 10/11 x64 and macOS (Apple Silicon first). Primary development on macOS; a Windows laptop is available for validation.
 **Model:** local-first, single-user desktop app; many library roots; optional AI.
 **Stack:** Tauri 2 · Rust · React + TypeScript · SQLite · libvips · ExifTool · optional local embeddings (EmbeddingGemma 2) · optional cloud AI providers.
@@ -329,14 +329,22 @@ CREATE TABLE asset_files (
   role TEXT NOT NULL DEFAULT 'primary',     -- v1 uses only 'primary'; later: raw, sidecar, live_video, edited
   PRIMARY KEY (asset_id, file_id)
 );
+-- Split in two (TASK-3A, migration 9): a lean table that the background queue probes at every start,
+-- and a separate table for the large, rarely read dump. No ExifTool text is ever stored (D28).
 CREATE TABLE asset_metadata (
-  asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,
-  exif_json TEXT, iptc_json TEXT, xmp_json TEXT,
-  metadata_version INTEGER NOT NULL DEFAULT 1,
-  extracted_at_ms INTEGER NOT NULL,
-  extraction_status TEXT NOT NULL DEFAULT 'success'
+  asset_id TEXT PRIMARY KEY REFERENCES assets(id) ON DELETE CASCADE,   -- WITHOUT ROWID
+  extraction_status TEXT NOT NULL
     CHECK (extraction_status IN ('success','partial','failed','unsupported')),
-  error_message TEXT
+  error_code TEXT,                          -- fixed codes: exiftool_error, timeout, output_too_large, exiftool_crashed, invalid_output, unreadable
+  metadata_version INTEGER NOT NULL,
+  extracted_at_ms INTEGER NOT NULL,
+  source_size_bytes INTEGER NOT NULL, source_modified_at_ms INTEGER NOT NULL, source_name TEXT NOT NULL,  -- what was read; a difference from `files` queues the asset again
+  caption TEXT,
+  truncated INTEGER NOT NULL DEFAULT 0 CHECK (truncated IN (0,1))
+);
+CREATE TABLE asset_metadata_dump (
+  asset_id TEXT NOT NULL UNIQUE REFERENCES assets(id) ON DELETE CASCADE,
+  exif_json TEXT, iptc_json TEXT, xmp_json TEXT   -- together at most 256 KB; never SourceFile or the System group (they carry paths)
 );
 
 -- Disposable generated outputs
@@ -467,8 +475,10 @@ CREATE TABLE asset_embeddings (
 
 CREATE TABLE app_settings (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
 
+-- TASK-3A, migration 10: the FTS row is keyed by assets.rowid (no VACUUM exists in the code, risk 104), has no
+-- folder_path (a folder rename would rewrite many rows; the folder filter exists), and a delete trigger.
 CREATE VIRTUAL TABLE assets_fts USING fts5(
-  asset_id UNINDEXED, filename, folder_path, caption, tags, camera_model,
+  filename, caption, camera, tags,
   tokenize='unicode61 remove_diacritics 2');
 ```
 
@@ -549,9 +559,9 @@ Use a Tauri custom URI protocol (for example `asset-thumb://<asset_id>/<kind>`) 
 ### 7.3 Metadata
 
 - ExifTool batch JSON, read-only, `-n` numeric output plus a separate human pass if needed, minor-warning tolerance (`-m`), with per-call size/time caps, and a restart policy. Never interpolate paths into a shell; pass an arguments file or arg array, with `-charset filename=<native>` handling per OS (verified on Windows non-ASCII paths in TASK-0A). A kill-on-timeout test exists on macOS; the Windows variant is added with the metadata work.
-- Normalise into `assets` columns (dimensions, orientation, date taken with its source, camera, lens, exposure, GPS). Keep full tag dumps in `asset_metadata` with size caps (truncate and flag over 256 KB).
-- Date taken priority: `DateTimeOriginal` → `CreateDate` → `ModifyDate` → filename pattern → file mtime. Record which one won in `date_taken_source`. Keep the offset if present (`OffsetTimeOriginal`).
-- GPS is stored (lat/lon as REAL, altitude in `asset_metadata`) from v1 even though the map is later (§13.2). It is treated as sensitive: never sent to a cloud provider by default (§9.3).
+- Normalise into `assets` columns (dimensions, orientation, date taken with its source, camera, lens, exposure, GPS), in the same transaction as the `asset_metadata` row. Keep full tag dumps in `asset_metadata_dump` with size caps (truncate and flag over 256 KB). ExifTool runs in batches (`METADATA_BATCH_SIZE` 100, chosen by benchmark on both machines); results are matched by position; a failed batch is split in halves down to the single bad file; ExifTool missing is an environmental failure (job code `exiftool_unavailable`, no `failed` marks, D46).
+- Date taken priority: `DateTimeOriginal` → `CreateDate` → `ModifyDate` → filename pattern → file mtime. Record which one won in `date_taken_source` (`exif_original`, `exif_create`, `exif_modify`, `filename`, `file_mtime`). Keep the offset if present (`OffsetTimeOriginal`). **Convention (D58, TASK-3A):** `date_taken_ms` is the wall-clock time written in the file read as if it were UTC (a photo taken at 10:15 stays on its calendar day wherever the app is opened); the offset sits in `tz_offset_min`; the file-time fallback is a real instant and can be off by the zone offset in a day filter (risk 113). Invalid values (zero dates, impossible calendar dates, year below 1900 or above next year) fall through to the next source.
+- GPS is stored (lat/lon as signed REAL, south and west negative; exactly (0, 0) and out-of-range values are treated as absent; altitude is not stored) from v1 even though the map is later (§13.2). It is treated as sensitive: never sent to a cloud provider by default (§9.3).
 - Metadata extraction failure yields `partial/failed` status and never blocks thumbnailing or browsing.
 
 ---
@@ -960,3 +970,4 @@ Phase ordering note: Phase 5 (file operations) is deliberately after browsing, s
 - 2026-11-24 — v2.1.6: TASK-1D accepted (round 2) and merged. §3.5 D30 (scanning rules) added as Accepted, including (m) `.photoslibrary` packages are skipped and (n) the stale side of move matching excludes rows already `missing`; §6.2 steps 1, 2, 3, 5, 6, 7 and 8 say what the scanner does (extension-only classification, the skip rules, nothing missing unless the walk completed and never below an unreadable directory, a dead walker is an error, identity-only one-to-one moves after the walk, the 100-warning cap); §12.3 says the folder dialog is `rfd` run from Rust and no dialog plugin is allowed to the WebView. No behaviour changed.
 - 2026-11-26 — v2.1.7: TASK-1E accepted (round 2) and merged (`c61dad7`, `accepted/1E`); TASK-1F written. §3.5: D31 (coding agent is Gemini 4 Hydrogen, policy in `docs/AGENT_PROFILE.md`), D32 (jobs and progress, Accepted with 1E) and D33 (offline roots and honest availability, Proposed with 1F). §5.2: `jobs.root_id` and `idx_jobs_root_created` (migration 4). §6.1: nothing is written to file or folder rows when a root goes offline or returns; the volume under a root is checked before every scan; re-attaching a returned root. §6.2 steps 1 and 5 say what the job manager does. §11: what Phase 1 built (one job kind, no queue, no resume of scans, start-up reconciliation, retention of 20). No behaviour of the scanner changed.
 - 2026-11-28 — v2.1.8: TASK-1F and TASK-1G accepted and merged (1G after three review rounds). §3.5: D33 Accepted; new D34 to D39 (go big first; watcher hints; BSL-1.0 exception for `xxhash-rust`; round 3 inside 1G; foreign-key indexes, amended to cascading keys; never-scanned roots and counts excluding `missing`). §5.2: migration 5 adds four foreign-key indexes; §5.3 notes on D38 and D39; §6.3 says what the watcher and scheduler do.
+- 2026-12-12 — v2.1.9: TASK-3A Part 0, A and B reviewed (ACCEPT with findings, not yet merged). §5.2: `asset_metadata` split into a lean table and `asset_metadata_dump`; `assets_fts` has `filename, caption, camera, tags` keyed by `assets.rowid`. §7.3: batch ExifTool with bisection, date convention D58, signed GPS rules. Not amended yet (they land with TASK-3B): §5.2 tags and albums columns (color, emoji, `name_key`; no `kind`, `smart_rule_json`, `position`) and §14.1 (details panel on the left). Decisions D40 to D65 are in `docs/STATUS.md`, not in §3.5.

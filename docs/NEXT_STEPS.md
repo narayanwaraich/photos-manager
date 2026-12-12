@@ -1,188 +1,99 @@
-# Next steps (sync-41, written 2026-12-11: TASK-3A is written, the agent starts next)
+# Next steps (sync-42, written 2026-12-12: TASK-3A Part 0, A and B accepted with findings; your manual checks come before the merge)
 
-**This file is `NEXT_STEPS-41.md`. The identical live copy is `NEXT_STEPS.md`. Older ones: `NEXT_STEPS-29.md` to `-38.md`, `NEXT_STEPS-40.md` (there is no `-39`), and `git log --oneline -- docs/NEXT_STEPS.md`.**
+**This file is `NEXT_STEPS-42.md`. The identical live copy is `NEXT_STEPS.md`. Older ones: `NEXT_STEPS-29.md` to `-38.md`, `-40.md`, `-41.md` (there is no `-39`), and `git log --oneline -- docs/NEXT_STEPS.md`.**
 
-**Shells.** Blocks marked `bash` are for the **Mac Terminal** (prompt ends in `%` or `$`). Blocks marked `cmd` are for the **laptop's Command Prompt** (prompt like `C:\Users\apsar\...>`). If a laptop prompt starts with `PS`, you are in PowerShell: close it and open `cmd` (lesson 26).
+**Shells.** Blocks marked `bash` are for the **Mac Terminal** (prompt ends in `%` or `$`). Blocks marked `cmd` are for the **laptop's Command Prompt** (prompt like `C:\Users\apsar\...>`). If a laptop prompt starts with `PS`, you are in PowerShell: close it and open `cmd` (lesson 26). Where a `cmd` line starts the word `powershell`, it runs one PowerShell command from inside `cmd`; you stay in `cmd`.
 
 **Where we are, in six lines.**
-1. **TASK-3A is written** (`tasks/TASK-3A-metadata-search-tags-pregen-41.md`): the whole of Phase 3 as one task, about 12,000 lines, six commits (Part 0, then metadata, search and filters, favourites and tags, albums and the left column, thumbnail pre-generation last).
-2. Everything you decided is in it, in your words: a star for favourites; tags you type, with an emoji and one of 8 colours; albums you fill by hand; a search box with removable chips; the details panel **on the left under the folder tree**; location as numbers; place names later as their own task; thumbnails made in the background by themselves at the lowest priority, on disk, not in RAM.
-3. **Five places where the task deliberately differs from the written spec** (the date convention, a split metadata table, no folder path in search, no AI columns on tags, the left panel). They are listed in the task and in `STATUS.md` D57 to D64; **I update the spec at the review**. You may veto any decision D57 to D64 by saying so before you start the agent.
-4. **Privacy rule for this task:** the agent is a cloud model. It gets **no photo library and no photo with location**. It builds everything from generated test files (and, if you want, your three DNG copies). **You** run the real-photo probe on your own copies and send me only counts and numbers.
-5. **You do three things:** Part A (Mac, 10 minutes: commit sync-41), Part B (Mac: start the agent), Part D (after the agent finishes: both machines, the numbers I need *before* the review).
-6. **No manual check yet**; I give the exact commands for it in the review session.
+1. The agent's work on `task/3A` (Part 0, metadata, search and filters) is **accepted with findings** (`reports/REVIEW-3A-42.md`), after two rounds. Not merged yet.
+2. **Not built:** favourites and tags (C1), albums and the left column (C2), thumbnail pre-generation (D). They become **TASK-3B**, written after the merge. Until then the app has metadata, a search box and filters, but no star, tags or albums.
+3. The laptop's red probe and benchmark were **my** mistake (a release build needs `PHOTOS_DEV_ALLOW_SYSTEM_EXIFTOOL=1`); with it, both ran. Lesson 28 explains it.
+4. **You do four things:** Part A (Mac: commit sync-42), Part B (both machines: three manual checks), Part C (optional, laptop: one read-only control), Part D (Mac: merge, tag; both machines: verify `main`).
+5. **Until the merge, run the app only from the branch `task/3A`.** The first start with this branch adds two tables to your catalogue database. The old `main` does not know them and (from my knowledge of the database library, not tested here) refuses to start on that database with a migration error. If that ever happens, send me the message; nothing is lost, the originals are never touched.
+6. **Privacy as before:** numbers, counts and words only. No screenshot that shows a map, an address or coordinates.
 
-## Part A: commit sync-41 (Mac, about 10 minutes)
+## Part A: commit sync-42 (Mac, about 10 minutes)
 
-Save `sync-41.zip` to `~/Downloads/`. It has 8 files: `tasks/TASK-3A-metadata-search-tags-pregen-41.md`, `docs/STATUS.md`, `docs/STATUS-41.md`, `docs/NEXT_STEPS.md`, `docs/NEXT_STEPS-41.md`, `docs/AGENT_PROFILE.md`, `docs/AGENT_PROFILE-41.md`, `docs/LEARNING-lesson27-41.md`. (If the download fails, the task file, `STATUS.md`, `NEXT_STEPS.md`, `AGENT_PROFILE.md` and the lesson are also in the Photo Manager Project. The `-41` copies of STATUS, NEXT_STEPS and AGENT_PROFILE are word-for-word the same as those live files, so you can save the live ones under both names.)
+Save `sync-42.zip` to `~/Downloads/`. It has 10 files: `tasks/TASK-3A-amendment-42.md`, `reports/REVIEW-3A-42.md`, `IMPLEMENTATION_SPEC.md`, `docs/STATUS.md`, `docs/STATUS-42.md`, `docs/NEXT_STEPS.md`, `docs/NEXT_STEPS-42.md`, `docs/AGENT_PROFILE.md`, `docs/AGENT_PROFILE-42.md`, `docs/LEARNING-lesson28-42.md`. (If the download fails, the live `STATUS.md`, `NEXT_STEPS.md`, `AGENT_PROFILE.md`, the review, the amendment and the lesson are in the Photo Manager Project; the `-42` copies are word for word the same as the live ones. The spec file is only in the zip: tell me and I will paste it.)
 
-**A1. Check the zip is there before anything else.**
+**A1. Check the zip is there before anything else** (`bash`).
 
 ```bash
 cd ~/Desktop/Projects/photos-manager
 git checkout main
 git pull
 git status --short
-ls -l ~/Downloads/sync-41.zip
+ls -l ~/Downloads/sync-42.zip
 ```
 
-Expected: `git pull` prints `Already up to date.`; `git status --short` prints nothing; `ls` prints one line with `sync-41.zip`. **If `ls` says "No such file or directory", stop and tell me** (do not run the rest). If `git status --short` prints anything, stop and send me the output.
+Expected: `git pull` prints `Already up to date.`; `git status --short` prints nothing; `ls` prints one line with `sync-42.zip`. **If `ls` says "No such file or directory", stop and tell me.** If `git status --short` prints anything, stop and send me the output.
 
-**A2. Unpack and copy.**
+**A2. Unpack and copy** (`bash`).
 
 ```bash
-rm -rf ~/Desktop/sync-41-unpacked
-unzip -o ~/Downloads/sync-41.zip -d ~/Desktop/sync-41-unpacked
-find ~/Desktop/sync-41-unpacked -type f | sort
+rm -rf ~/Desktop/sync-42-unpacked
+unzip -o ~/Downloads/sync-42.zip -d ~/Desktop/sync-42-unpacked
+find ~/Desktop/sync-42-unpacked -type f | sort
 ```
 
-Expected: exactly the 8 paths above, each under `~/Desktop/sync-41-unpacked/`. If the list differs, send it to me. Then:
+Expected: exactly the 10 paths above, each under `~/Desktop/sync-42-unpacked/`. Then:
 
 ```bash
-cp ~/Desktop/sync-41-unpacked/tasks/TASK-3A-metadata-search-tags-pregen-41.md tasks/TASK-3A-metadata-search-tags-pregen-41.md
-cp ~/Desktop/sync-41-unpacked/docs/STATUS.md docs/STATUS.md
-cp ~/Desktop/sync-41-unpacked/docs/STATUS-41.md docs/STATUS-41.md
-cp ~/Desktop/sync-41-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
-cp ~/Desktop/sync-41-unpacked/docs/NEXT_STEPS-41.md docs/NEXT_STEPS-41.md
-cp ~/Desktop/sync-41-unpacked/docs/AGENT_PROFILE.md docs/AGENT_PROFILE.md
-cp ~/Desktop/sync-41-unpacked/docs/AGENT_PROFILE-41.md docs/AGENT_PROFILE-41.md
-cp ~/Desktop/sync-41-unpacked/docs/LEARNING-lesson27-41.md docs/LEARNING-lesson27-41.md
+cp ~/Desktop/sync-42-unpacked/tasks/TASK-3A-amendment-42.md tasks/TASK-3A-amendment-42.md
+cp ~/Desktop/sync-42-unpacked/reports/REVIEW-3A-42.md reports/REVIEW-3A-42.md
+cp ~/Desktop/sync-42-unpacked/IMPLEMENTATION_SPEC.md IMPLEMENTATION_SPEC.md
+cp ~/Desktop/sync-42-unpacked/docs/STATUS.md docs/STATUS.md
+cp ~/Desktop/sync-42-unpacked/docs/STATUS-42.md docs/STATUS-42.md
+cp ~/Desktop/sync-42-unpacked/docs/NEXT_STEPS.md docs/NEXT_STEPS.md
+cp ~/Desktop/sync-42-unpacked/docs/NEXT_STEPS-42.md docs/NEXT_STEPS-42.md
+cp ~/Desktop/sync-42-unpacked/docs/AGENT_PROFILE.md docs/AGENT_PROFILE.md
+cp ~/Desktop/sync-42-unpacked/docs/AGENT_PROFILE-42.md docs/AGENT_PROFILE-42.md
+cp ~/Desktop/sync-42-unpacked/docs/LEARNING-lesson28-42.md docs/LEARNING-lesson28-42.md
 git status --short
 ```
 
-Expected: the last command prints exactly these 8 lines (order may differ). **If any line mentions `src`, `src-tauri`, `.github` or `Cargo`, stop and send me the output.**
+Expected (order may differ). **If any line mentions `src`, `src-tauri`, `.github` or `Cargo`, stop and send me the output.**
 
 ```
+ M IMPLEMENTATION_SPEC.md
  M docs/AGENT_PROFILE.md
  M docs/NEXT_STEPS.md
  M docs/STATUS.md
-?? docs/AGENT_PROFILE-41.md
-?? docs/LEARNING-lesson27-41.md
-?? docs/NEXT_STEPS-41.md
-?? docs/STATUS-41.md
-?? tasks/TASK-3A-metadata-search-tags-pregen-41.md
+?? docs/AGENT_PROFILE-42.md
+?? docs/LEARNING-lesson28-42.md
+?? docs/NEXT_STEPS-42.md
+?? docs/STATUS-42.md
+?? reports/REVIEW-3A-42.md
+?? tasks/TASK-3A-amendment-42.md
 ```
 
-**A3. Commit and push.**
+**A3. Commit and push** (`bash`).
 
 ```bash
-git add tasks/TASK-3A-metadata-search-tags-pregen-41.md docs/STATUS.md docs/STATUS-41.md docs/NEXT_STEPS.md docs/NEXT_STEPS-41.md docs/AGENT_PROFILE.md docs/AGENT_PROFILE-41.md docs/LEARNING-lesson27-41.md
-git commit -m "docs: sync-41, TASK-3A written (D56 accepted, D57 to D64 proposed), risks 109 to 114, lesson 27 [skip ci]"
+git add IMPLEMENTATION_SPEC.md docs/STATUS.md docs/STATUS-42.md docs/NEXT_STEPS.md docs/NEXT_STEPS-42.md docs/AGENT_PROFILE.md docs/AGENT_PROFILE-42.md docs/LEARNING-lesson28-42.md reports/REVIEW-3A-42.md tasks/TASK-3A-amendment-42.md
+git commit -m "docs: sync-42, review of TASK-3A (Part 0, A and B accepted with findings), amendment 42, D65, risks 115 to 118, lesson 28, spec v2.1.9 [skip ci]"
 git push origin main
 git log --oneline -3
 git status --short
 ```
 
-Expected: `8 files changed`; the push succeeds (no CI run starts); `git log --oneline -3` shows the new `docs: sync-41` commit, then `b195b4c`, then `5be4b70`; `git status --short` prints nothing. **Keep the `git log` output.**
+Expected: `10 files changed`; the push succeeds (no CI run starts); `git log --oneline -3` shows the new `docs: sync-42` commit, then `ebab322`, then `b195b4c`; `git status --short` prints nothing. **Keep the `git log` output.**
 
-## Part B: start TASK-3A (Mac, then Antigravity)
+## Part B: three manual checks (both machines; the Mac first)
 
-**B1. Check the DNG copies (optional, 10 seconds).** In 2B you put three DNG copies in `~/Desktop/pm-raw-sample/`. The agent may read them (read-only) for the metadata probe. Nothing else is given to it.
-
-```bash
-ls -l ~/Desktop/pm-raw-sample
-```
-
-If the folder is gone, that is fine: delete the last paragraph of the prompt in B3.
-
-**B2. Branch.**
-
-```bash
-cd ~/Desktop/Projects/photos-manager
-git checkout main
-git pull
-git status --short
-git checkout -b task/3A
-git push -u origin task/3A
-git branch --show-current
-```
-
-Expected: `git status --short` prints nothing; the last command prints `task/3A`.
-
-**B3. Agent.**
-
-1. Open Antigravity on the folder `~/Desktop/Projects/photos-manager` and start a **new conversation**.
-2. In the model picker choose **Gemini 4 Hydrogen** and effort **High**.
-3. Paste exactly this:
-
-```
-Read AGENTS.md and tasks/TASK-3A-metadata-search-tags-pregen-41.md. Do exactly that task on branch task/3A.
-Effort setting (set by the owner in the picker): high.
-Build it as the six commits the task lists (commit 0 is Part 0). Each commit must pass pnpm verify, be pushed, and have CI green on BOTH operating systems before you start the next one (check with: gh run list --branch task/3A --limit 12). If you must stop, stop after a green commit and say what is left.
-Do not start any other task. When finished (or stopped at a green commit), write reports/REPORT-3A.md and stop.
-
-You are given no photo library and no photo with location. Use generated fixtures. If the folder ~/Desktop/pm-raw-sample/ exists, it holds three DNG copies: you may read them, read-only, through the environment variable PM_PHOTO_SAMPLE for the metadata_sample_probe test. Never copy a photo into the repository, and never put a path, file name, coordinate or caption in the report.
-```
-
-4. **Questions box rule (from 1G):** if Antigravity asks you something you do not fully understand, copy the question into a chat with me and I will explain it before you answer. Do not pick "recommended" without understanding it.
-5. This task is long (six commits, about 12,000 lines). The agent may take many hours, and it may stop on purpose at a stop condition (for example if a search shape is slower than 300 ms). That is the task working as designed. Watch progress any time with:
-
-```bash
-cd ~/Desktop/Projects/photos-manager
-gh run list --branch task/3A --limit 12
-```
-
-## Part C: the real-photo probe (your copies, your machines; do this while the agent works)
-
-The probe reads photos and prints **only counts**, no path, no file name and **no coordinates**. It runs only after the agent has written it, so this part only prepares the copies now.
-
-**C1. Mac.** Make a folder **outside the repo** and put **copies** (not the originals, not a link) of: a few hundred photos from your iPhone with location, ten to fifty photos from other folders, and, if you know of any, a few damaged or odd files. Drag the source folder into Terminal to get its path:
-
-```bash
-mkdir -p ~/Desktop/pm-photo-sample
-cp -R "/PATH/TO/A/FOLDER/OF/COPIES" ~/Desktop/pm-photo-sample/
-find ~/Desktop/pm-photo-sample -type f | wc -l
-```
-
-Replace `/PATH/TO/A/FOLDER/OF/COPIES` with the real path. The last command prints how many files you now have; keep it between 100 and 2,000.
-
-**C2. Laptop** (Command Prompt, `cmd`):
-
-```
-mkdir C:\pm-photo-sample
-xcopy "C:\PATH\TO\A\FOLDER\OF\PHOTOS" C:\pm-photo-sample\ /E /I /Y
-dir C:\pm-photo-sample /s | find "File(s)"
-```
-
-Replace `C:\PATH\TO\A\FOLDER\OF\PHOTOS` with a real folder (iPhone photos with location, if the laptop has them). `xcopy` copies; it never moves.
-
-**Never add these sample folders to the app as library folders.** They are only for the probe. **Do not send me screenshots of anything that shows where you live**; I will ask for the probe's numbers.
-
-## Part D: when the agent says it is done (both machines, before the review)
-
-I need the laptop's numbers **before** the review session (lesson 23), not during it. The test names below come from the task; if a command says `running 0 tests`, tell me and do not guess another name.
-
-**D1. Mac: verify and the log** (`bash`).
+**B0. Get the branch** (`bash`, Mac).
 
 ```bash
 cd ~/Desktop/Projects/photos-manager
 git fetch
 git checkout task/3A
 git pull
-pnpm install
-pnpm verify 2>&1 | tee ~/Desktop/verify-3A-mac.txt | tail -40
+git log --oneline -1
 git status --short
-git log --oneline -12
-gh run list --branch task/3A --limit 12
+pnpm install
 ```
 
-Keep the last 40 lines of `pnpm verify`, the `git log` lines and the `gh run list` output. **Read the output for the word "warning"**: `grep -n -i warning ~/Desktop/verify-3A-mac.txt` prints nothing if there is none (send me what it prints).
-
-**D2. Mac: search timings, the one benchmark I want from your own terminal** (`bash`).
-
-```bash
-cd ~/Desktop/Projects/photos-manager
-cargo test --manifest-path src-tauri/Cargo.toml --release bench_search_shapes -- --ignored --nocapture 2>&1 | tee ~/Desktop/bench-3A-search-mac.txt | tail -60
-```
-
-**D3. Mac: the probe on your copies** (`bash`). It prints counts only.
-
-```bash
-cd ~/Desktop/Projects/photos-manager
-PM_PHOTO_SAMPLE=~/Desktop/pm-photo-sample cargo test --manifest-path src-tauri/Cargo.toml --release metadata_sample_probe -- --ignored --nocapture 2>&1 | tee ~/Desktop/probe-3A-mac.txt | tail -20
-```
-
-**D4. Laptop: verify** (`cmd`; the four `set` lines first, every time you open a new window):
+Expected: `git log --oneline -1` starts with `171045b`; `git status --short` prints nothing. **Laptop** (`cmd`; the four `set` lines first, every time you open a new window):
 
 ```
 cd C:\Users\apsar\Projects\photos-manager
@@ -194,61 +105,176 @@ set REQUIRE_HEIC=1
 git fetch
 git checkout task/3A
 git pull
-pnpm install
-pnpm verify > windows\verify-3A.txt 2>&1
+git log --oneline -1
 git status --short
-findstr /i /n "warning" windows\verify-3A.txt
+pnpm install
 ```
 
-Keep `windows\verify-3A.txt` (the file is your evidence; send me the file, or its last 40 lines, and whatever `findstr` printed; `findstr` prints nothing if there is no warning). **Warnings only the laptop prints were the lesson of 2B (risk 106); I read them this time.** Plug the laptop in and set power mode to **Performance** for D5 to D7, and tell me which you used.
+Same expectation. Start the app with `pnpm tauri dev` (Mac `bash`, laptop `cmd` window with the `set` lines). **The app runs ExifTool from your PATH in this mode (a debug build), so no extra variable is needed here; it is only the `--release` test runs that need one.**
 
-**D5. Laptop: search timings** (`cmd`, same window, the four `set` lines still active):
+**Check 2: background work (Mac and laptop).** What it shows: the status line counts photo details by itself, the grid stays smooth, quitting and starting again resumes, the checkbox stops it.
+1. Start the app (`pnpm tauri dev`). Open the **Library Folders** card. Under the cache line there is a checkbox "Prepare photo details and thumbnails in the background" and one text line, like "Photo details: 12,300 of 62,874 ready".
+2. The app works one folder at a time, the oldest folder first, so the big synthetic folders (`cat-10k`, `cat-100k`) may go first. On the Mac I expect about 200 real photos per second (62,874 take about 5 minutes) and about 600 generated files per second; on the laptop about 15 to 25 real photos per second and about 55 generated files per second (the 100,000-file synthetic folder can take half an hour there; that is expected, not a fault).
+3. Write down the status line **three times** with the clock time: right after the start, after about 30 seconds, after about 60 seconds.
+4. While it counts, do the **same drag test as 2B C2** (drag the scrollbar through the grid for about 20 seconds) and read the frame meter. Say if the grid stayed smooth and give the fps and the worst frame time.
+5. **Quit and restart:** close the app window while the count is in the middle (write down the number), start the app again with `pnpm tauri dev`. The count should continue from about where it was, not from zero. Write down both numbers.
+6. **Off:** untick the checkbox. The count must stop within about 5 seconds. Read the line twice, 10 seconds apart; the number must not move. Tick it again; the count should move again within a few seconds.
+7. When a folder finishes, the line says "All photo details are ready" (when every folder is done). Write down how long it took from the first start, if you waited for it (you do not have to wait for the whole laptop run: say how far it got).
+8. Send me: the three status lines with times, the fps and worst frame, the two restart numbers, and yes or no for "stops within 5 seconds" and "starts again". On the laptop also say which power mode and whether it was plugged in.
+
+**Check 3: search and filters (Mac and laptop; use `cat-100k`, then your real folder).**
+1. Click the grid, press **Cmd+F** (Mac) or **Ctrl+F** (laptop): the search box above the grid gets the cursor. Type `img`: a long list appears. Type a longer name, for example `img_0001`: the list shrinks. Press **Esc** inside the box: the text clears.
+2. Press the **Filters** button. Set a date range (one year), then a camera, then "has location", then "favourites only" (there are no favourites yet: you should see "No photos match these filters." and a "Clear filters" button, never the empty-library text). Each filter adds a **chip** under the box; remove them one by one with the chip's cross; after each removal the list changes.
+3. **The banner:** untick the background checkbox while details are only partly done (check 2, step 6), then type a name in the search box: a banner says "Photo details are still being prepared (12,300 of 62,874 done), so these results may be incomplete." Tick the checkbox again and wait until the details finish: the banner goes away. (Filters on file size alone do not show the banner.)
+4. For each of text search, date, camera, has location say how it felt: **instant, about a second, or slow**. Do the 2B drag test once with a filter on and give the fps and worst frame.
+5. Search the real folder: type a part of a file name you know. Say if the right photos come up.
+6. **Viewer details:** open one photo that has a location (Enter on a tile). The info overlay should show date, camera, lens, size, and the location **as numbers**. Say only yes or no for each of: date, camera, lens, size, location present; if the date came from the file name or the file's date, a short hint says so. **Do not send a screenshot of this overlay.**
+7. Send me the words (instant, about a second, slow), the fps figures, and yes or no for each step. Screenshots are welcome of the search box with chips and of the banner; **not** of the viewer overlay.
+
+**Check 8: originals untouched (both machines, a copy only).** What it shows: after the app has scanned a folder, read its details and made thumbnails, no photo changed by one byte, no modified time changed and no new file appeared.
+
+Mac (`bash`): make a small copy outside the repo, record it, let the app work on it, record it again.
+
+```bash
+mkdir -p ~/Desktop/pm-check8
+find ~/Desktop/pm-photo-sample -type f -iname '*.jpg' | head -40 | while read -r f; do cp -p "$f" ~/Desktop/pm-check8/; done
+ls -a ~/Desktop/pm-check8 | wc -l
+cd ~/Desktop/pm-check8
+ls -a > ~/Desktop/list-before-mac.txt
+shasum -a 256 * > ~/Desktop/sums-before-mac.txt
+stat -f "%m %N" * > ~/Desktop/times-before-mac.txt
+cd ~/Desktop/Projects/photos-manager
+```
+
+Expected: the count is 42 for 40 files (`.` and `..` count); if the number is much smaller, tell me. Now in the app (`pnpm tauri dev`): **Add folder** `~/Desktop/pm-check8` (not `pm-photo-sample`), press **Scan**, wait until its details are ready, scroll through it so thumbnails are made, open two photos in the viewer. Quit the app. Then:
+
+```bash
+cd ~/Desktop/pm-check8
+ls -a > ~/Desktop/list-after-mac.txt
+shasum -a 256 * > ~/Desktop/sums-after-mac.txt
+stat -f "%m %N" * > ~/Desktop/times-after-mac.txt
+diff ~/Desktop/list-before-mac.txt ~/Desktop/list-after-mac.txt && echo LIST-SAME
+diff ~/Desktop/sums-before-mac.txt ~/Desktop/sums-after-mac.txt && echo SUMS-SAME
+diff ~/Desktop/times-before-mac.txt ~/Desktop/times-after-mac.txt && echo TIMES-SAME
+cd ~/Desktop/Projects/photos-manager
+```
+
+Expected: `LIST-SAME`, `SUMS-SAME`, `TIMES-SAME` (if Finder was open on the folder, a `.DS_Store` file may appear in the list: say so). Send me the three lines (or the diff output). Afterwards remove the folder from the app (**Remove** on its card: this never deletes files).
+
+Laptop (`cmd`, the four `set` lines active): about 19 photos.
 
 ```
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_search_shapes -- --ignored --nocapture > windows\bench-3A-search.txt 2>&1
+mkdir C:\pm-check8
+xcopy "C:\pm-photo-sample\IMG_059*.JPG" C:\pm-check8\ /Y
+xcopy "C:\pm-photo-sample\IMG_060*.JPG" C:\pm-check8\ /Y
+dir C:\pm-check8 /b | find /c /v ""
+dir C:\pm-check8 /b /a > windows\list-before-3A.txt
+powershell -NoProfile -Command "Get-ChildItem C:\pm-check8 -File -Force | Sort-Object Name | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash + ' ' + $_.LastWriteTimeUtc.Ticks + ' ' + $_.Length + ' ' + $_.Name }" > windows\sums-before-3A.txt
+type windows\sums-before-3A.txt
 ```
 
-**D6. Laptop: the other benchmarks** (`cmd`). First make the generated files (this writes about 100 MB; the folder must not exist yet):
+Expected: a count of about 19 and a text file with one line per photo (hash, time, size, name). (I could not run the PowerShell line here; if it prints an error, send me the error and I will change it.) Now in the app: **Add folder** `C:\pm-check8`, **Scan**, wait for its details, scroll, open two photos, quit the app. Then:
 
 ```
-set PM_BENCH_DIR=C:\pm-3a-bench\files
-set PM_BENCH_COUNT=2000
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_generate_catalogue_files -- --ignored --nocapture > windows\bench-3A-generate.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_exiftool_batch_sizes -- --ignored --nocapture > windows\bench-3A-batch.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_metadata_queue_query -- --ignored --nocapture > windows\bench-3A-queue.txt 2>&1
-set PM_BENCH_DIR=C:\pm-3a-bench\large
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_generate_large_jpegs -- --ignored --nocapture > windows\bench-3A-large.txt 2>&1
-cargo test --manifest-path src-tauri\Cargo.toml --release bench_pregen_bytes_per_thumbnail -- --ignored --nocapture > windows\bench-3A-pregen.txt 2>&1
+dir C:\pm-check8 /b /a > windows\list-after-3A.txt
+powershell -NoProfile -Command "Get-ChildItem C:\pm-check8 -File -Force | Sort-Object Name | ForEach-Object { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash + ' ' + $_.LastWriteTimeUtc.Ticks + ' ' + $_.Length + ' ' + $_.Name }" > windows\sums-after-3A.txt
+fc windows\list-before-3A.txt windows\list-after-3A.txt
+fc windows\sums-before-3A.txt windows\sums-after-3A.txt
 ```
 
-If a command prints `running 0 tests` in its file, or an error about `PM_BENCH_DIR`, send me the first lines of that file.
+Expected: both `fc` commands print `FC: no differences encountered`. Send me both outputs. Afterwards remove `C:\pm-check8` from the app (**Remove**).
 
-**D7. Laptop: the probe on your copies** (`cmd`). It prints counts only.
+## Part C (optional): one read-only control for the laptop's slow reading (risk 115)
+
+Why: the probe read 294 photos at 25.6 files per second, then 15.4 on a second run, against 198.6 on the Mac. A cold disk cache would make the second run faster, so it is not that. This part only **watches**; it changes nothing on the laptop.
+
+`cmd`, the four `set` lines, `REQUIRE_HEIC=1` and the two variables below active; plug in, power mode Performance:
 
 ```
+set PHOTOS_DEV_ALLOW_SYSTEM_EXIFTOOL=1
 set PM_PHOTO_SAMPLE=C:\pm-photo-sample
-cargo test --manifest-path src-tauri\Cargo.toml --release metadata_sample_probe -- --ignored --nocapture > windows\probe-3A.txt 2>&1
-type windows\probe-3A.txt
+cargo test --manifest-path src-tauri\Cargo.toml --release metadata_sample_probe -- --ignored --nocapture > windows\probe-3A-control1.txt 2>&1
+type windows\probe-3A-control1.txt
 ```
 
-Send me the files in `windows\` that start with `bench-3A-`, `probe-3A` and `verify-3A` (or paste their contents). **Do not delete `C:\pm-3a-bench`** until I say so.
+**While it runs** (it takes 12 to 20 seconds, so open Task Manager first: Ctrl+Shift+Esc, tab **Details**, click the **CPU** column twice so the busiest program is on top): read the CPU percentage of **MsMpEng.exe** (Antimalware Service Executable) and of **exiftool.exe** at two or three moments. Run it again once (`control2`). Send me: both `files_per_sec` values and the MsMpEng.exe and exiftool.exe percentages you saw. If MsMpEng.exe is high while the probe runs, the antivirus is the likely cause; **do not change any antivirus setting now**: we decide that together.
 
-## Part E: the review session
+## Part D: merge and close (after Part B passes on both machines)
 
-Open a new session in this Project titled **"TASK-3A review"** and bring: `reports/REPORT-3A.md`, the outputs from Part D, any Antigravity questions with your answers, and, if the agent stopped early at a green commit, say so (which commit it stopped at). The review is about 12,000 lines, so it goes in two sessions (code first, then tests and report); I will say so at the start. The manual check (search, tags, albums, background work, the cold cache test, a checksum check of a copy) comes after the review, with exact commands for both machines.
+Only when checks 2, 3 and 8 passed on both machines, or you have told me what failed and I have said to go on.
 
-## Three short questions for the review session (defaults in brackets; "defaults" is a valid answer)
+**D1. Squash-merge on the Mac** (`bash`).
 
-1. **Phase 3 laptop power:** which power mode and plugged in or battery during D5 to D7? [Performance, plugged in]
-2. **How many photos with location** are in the copies on each machine, roughly? [I do not know]
-3. **Do you want the "Try again" button text and the "Off" checkbox wording changed?** [no]
+```bash
+cd ~/Desktop/Projects/photos-manager
+git checkout main
+git pull
+git status --short
+git merge --squash task/3A
+git status --short
+git diff --cached --stat | tail -3
+```
+
+Expected: `git status --short` (the first one) prints nothing; the second lists files in `docs/`, `scripts/`, `src/`, `src-tauri/` and `reports/REPORT-3A.md`, and the stat ends with `35 files changed`. **If any path starts with `.github`, `capabilities`, `Cargo`, `package` or `pnpm-lock`, or the number is not 35, stop and send me the output.** Then:
+
+```bash
+git commit -m "feat(3A): Part 0, metadata ingestion, search and filters (TASK-3A commits 0 to 2, squash of task/3A at 171045b)"
+git push origin main
+git log --oneline -3
+gh run list --branch main --limit 3
+```
+
+CI takes 10 to 20 minutes. Repeat `gh run list --branch main --limit 3` until the top line shows a check mark and the three jobs are green. **If it turns red, send me the first red line and do not tag.** Then:
+
+```bash
+git tag accepted/3A-part1
+git push origin accepted/3A-part1
+git tag --list "accepted/3A*"
+```
+
+**D2. `pnpm verify` on `main`, both machines.** Mac (`bash`):
+
+```bash
+cd ~/Desktop/Projects/photos-manager
+git checkout main
+git pull
+pnpm install
+pnpm verify 2>&1 | tee ~/Desktop/verify-3A-main-mac.txt | tail -40
+git status --short
+grep -n -i warning ~/Desktop/verify-3A-main-mac.txt
+```
+
+Laptop (`cmd`, the four `set` lines and `REQUIRE_HEIC=1` first):
+
+```
+cd C:\Users\apsar\Projects\photos-manager
+git checkout main
+git pull
+pnpm install
+pnpm verify > windows\verify-3A-main.txt 2>&1
+git status --short
+findstr /i /n "warning" windows\verify-3A-main.txt
+```
+
+Send me the last 40 lines of each and whatever the warning search printed (libvips lines are known noise, risk 88; I look for a compiler warning). Do not delete `task/3A`, `task/2B`, `C:\pm-3a-bench` or the sample folders yet.
+
+## Part E: the next session
+
+Open a new session in this Project titled **"TASK-3B: write"**, after Part D is done. Bring only the answers below. I read the code at `main` first (the left column, the queue, the selection and the grid), then write the task for favourites, tags, albums, the left column and thumbnail pre-generation, with estimates that include the tests (about 1.7 times what I estimated for 3A).
+
+## Four short questions (defaults in brackets; "defaults" is a valid answer)
+
+1. **Laptop power mode and plugged in or on battery** during the probe and benchmark runs? [unknown; Part C uses plugged in, Performance]
+2. **How did you run the Mac's release probe and benchmark**: with `PHOTOS_DEV_ALLOW_SYSTEM_EXIFTOOL=1`, or did the command just work? [I do not remember]
+3. **Roughly how many photos are in `C:\Users\apsar\Pictures` now?** [2,469]
+4. **Do you veto D65** (merge Part 0, A and B now, and make C1, C2 and D the next task, TASK-3B)? [no veto]
 
 ## Keep as they are
 
-- The synthetic roots `cat-10k` and `cat-100k` stay in the app (Phase 3's search is checked on them). **Never add the folder with the original DNG files, nor the sample folders of Part C** (copies for the probe only).
-- The branch `task/2B` stays on GitHub for now. Do not run `git branch -D task/2B`.
+- The synthetic roots `cat-10k` and `cat-100k` stay in the app. **Never add the original DNG folder, `pm-photo-sample` or `C:\pm-photo-sample`** (copies for the probe only).
+- The branches `task/2B` and `task/3A` stay on GitHub for now. Do not run `git branch -D` on them.
 - **Reminder:** the read-only token behind `DEPS_TOKEN` expires on **2027-02-07**. Renew it in January 2027, or every CI run goes red on purpose.
 
-## Concept of the day (lesson 27): what a photo knows about itself, why "10:15" is not a moment in time, and why search needs an index
+## Concept of the day (lesson 28)
 
-Read `docs/LEARNING-lesson27-41.md` while the agent works (about 10 minutes, nothing to run). It explains EXIF and ExifTool in plain words, why the task stores a photo's date as the clock time written in the file, what a full-text index is and why the app searches with one, and why the task splits the metadata into two tables.
+Read `docs/LEARNING-lesson28-42.md` while the apps count up (about 10 minutes). It explains why a release build ignores the ExifTool on your PATH, why a green test can guard nothing, why one more run beats a good guess, and why ExifTool is run on many files at once. It has one optional one-minute experiment on the Mac that reads copies only.
