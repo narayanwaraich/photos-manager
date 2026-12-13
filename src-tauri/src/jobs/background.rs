@@ -367,6 +367,14 @@ impl BackgroundCoordinator {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_enabled_in_memory(&self) -> bool {
+        self.runtime
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .enabled
+    }
+
+    #[cfg(test)]
     pub fn set_running_counts_for_test(&self, running: &'static str, done: u64, total: u64) {
         let mut rt = self
             .runtime
@@ -604,7 +612,7 @@ impl BackgroundCoordinator {
 
     /// Spawns the background worker loop (called at startup after the main window is shown).
     pub fn spawn_loop(self: Arc<Self>) {
-        tokio::spawn(async move {
+        tauri::async_runtime::spawn(async move {
             let _ = self.sync_enabled_from_db().await;
             self.run_pending_until_idle().await;
             loop {
@@ -693,5 +701,33 @@ mod tests {
             roots: vec![mk_root("r1", true, 50, true)],
         };
         assert_eq!(next_background_task(&state), None);
+    }
+
+    #[test]
+    fn spawn_loop_runs_from_thread_without_tokio_runtime() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("test.db");
+        let pool = tauri::async_runtime::block_on(async {
+            let pool = database::init_pool(&db_path).await.expect("init_pool");
+            let mut conn = pool.acquire().await.expect("acquire");
+            database::set_background_work_enabled(&mut conn, false, 1)
+                .await
+                .expect("disable background work in db");
+            pool
+        });
+
+        let coord = BackgroundCoordinator::new(pool, Arc::new(Mutex::new(HashSet::new())));
+        assert!(coord.is_enabled_in_memory());
+        Arc::clone(&coord).spawn_loop();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while coord.is_enabled_in_memory() {
+            assert!(
+                Instant::now() < deadline,
+                "spawn_loop did not start and sync enabled state within 5s"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!coord.is_enabled_in_memory());
     }
 }
