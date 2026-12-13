@@ -440,3 +440,155 @@ None remaining for this stop checkpoint; ready for owner manual checks on commit
 3. **Pure scheduler state machine:** Isolating `next_background_task(&state) -> Option<BackgroundTask>` from `async`/Tauri runtime locking lets deterministic unit tests exhaustively verify scheduling priority rules without timers or locks (`src-tauri/src/jobs/background.rs:45`).
 4. **SQLite query plan control (`+a.rowid IN (...)`):** Unary `+` disables index usage on one column in SQLite so `idx_assets_primary_file` seeks only by `primary_file_id` instead of looping over a large `IN` subquery (`src-tauri/src/database/search.rs:347-357`).
 5. **Scoped per-commit Git checkpoints (`git show --stat`):** Committing one coherent theme per commit (`1d5eefa` -> `5a36376` -> `023fa7b`) and verifying CI per commit keeps bisecting, size budgeting, and safe stopping straightforward.
+
+---
+
+## 10. Amendment 43 (Round 3): Startup panic in `BackgroundCoordinator::spawn_loop`
+
+### Owner failure log (macOS `pnpm tauri dev`, three runs)
+
+```text
+thread 'main' panicked at src/jobs/background.rs:607:9:
+there is no reactor running, must be called from the context of a Tokio 1.x runtime
+  5: <photos_manager_lib::jobs::background::BackgroundCoordinator>::spawn_loop   at ./src/jobs/background.rs:607:9
+  6: photos_manager_lib::run::{closure#1}                                       at ./src/lib.rs:318:44
+  8..10: tauri::app::setup ...
+  17..18: tao ... AppState::launched / did_finish_launching
+libc++abi: terminating due to uncaught foreign exception
+```
+
+### Fix summary
+
+- Replaced bare `tokio::spawn` with `tauri::async_runtime::spawn` in `BackgroundCoordinator::spawn_loop` (`src-tauri/src/jobs/background.rs:614`, formerly `:607`; one-line production change, nothing else in the loop altered).
+- Added a plain `#[test]` (`spawn_loop_runs_from_thread_without_tokio_runtime`) and `#[cfg(test)]` helper `is_enabled_in_memory` in `src-tauri/src/jobs/background.rs`.
+- Commit `0bba683` (`0bba683a9506451acd13e6a7c6c8fddfdba9040d`): `1 file changed, 37 insertions(+), 1 deletion(-)` (`38` changed lines, within the 60-line limit).
+
+### `setup` closure Tokio-context audit
+
+**Raw grep (`src-tauri/src`):**
+
+```text
+$ grep -rnE "tokio::spawn|tokio::time::|Handle::(current|try_current)|tokio::sync::Notify|tauri::async_runtime::|spawn_loop|spawn_search_reconcile|spawn_watcher_and_scheduler" src-tauri/src
+src-tauri/src/database/search.rs:266:pub fn spawn_search_reconcile(pool: SqlitePool) {
+src-tauri/src/database/search.rs:267:    tauri::async_runtime::spawn(async move {
+src-tauri/src/bench/mod.rs:1739:            if tokio::time::timeout(std::time::Duration::from_secs(secs), total_future)
+src-tauri/src/watcher/manager.rs:408:pub fn spawn_watcher_and_scheduler(
+src-tauri/src/watcher/manager.rs:414:    tauri::async_runtime::spawn(async move {
+src-tauri/src/watcher/manager.rs:419:        let mut ticker = tokio::time::interval(Duration::from_secs(1));
+src-tauri/src/watcher/mod.rs:14:pub use manager::{run_auto_scan_tick, spawn_watcher_and_scheduler, WatcherManager};
+src-tauri/src/watcher/tests.rs:955:    tokio::time::sleep(Duration::from_millis(250)).await;
+src-tauri/src/watcher/tests.rs:970:        tokio::time::sleep(Duration::from_millis(100)).await;
+src-tauri/src/lib.rs:181:            tauri::async_runtime::spawn(async move {
+src-tauri/src/lib.rs:225:                tauri::async_runtime::block_on(async { startup_with_path(&app_data_dir).await });
+src-tauri/src/lib.rs:230:                    tauri::async_runtime::block_on(async {
+src-tauri/src/lib.rs:257:                    tauri::async_runtime::spawn(async move {
+src-tauri/src/lib.rs:293:                    tauri::async_runtime::spawn(async move {
+src-tauri/src/lib.rs:296:                        let mut interval = tokio::time::interval(
+src-tauri/src/lib.rs:318:                    background_coordinator.spawn_loop();
+src-tauri/src/lib.rs:319:                    database::spawn_search_reconcile(pool.clone());
+src-tauri/src/lib.rs:320:                    watcher::spawn_watcher_and_scheduler(
+src-tauri/src/lib.rs:344:                        tauri::async_runtime::block_on(async move {
+...
+src-tauri/src/jobs/background.rs:115:    notify: tokio::sync::Notify,
+src-tauri/src/jobs/background.rs:133:            notify: tokio::sync::Notify::new(),
+src-tauri/src/jobs/background.rs:158:            notify: tokio::sync::Notify::new(),
+src-tauri/src/jobs/background.rs:415:                    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+src-tauri/src/jobs/background.rs:417:                            tokio::time::sleep(wait).await;
+src-tauri/src/jobs/background.rs:606:    pub fn spawn_loop(self: Arc<Self>) {
+src-tauri/src/jobs/background.rs:607:        tokio::spawn(async move {
+```
+*(Remaining lines in the grep are inside `bench/mod.rs`, `tests.rs` / `#[cfg(test)]`, `library/`, `image_pipeline/`, `metadata/`, `scanner/`, and `jobs/mod.rs` worker/job execution paths not called synchronously from `setup`.)*
+
+**Audit table (all Tokio-context / timer / `Notify` calls reachable synchronously from `setup` in `src-tauri/src/lib.rs:191-334`):**
+
+| File & line | Call / construct | Needs a runtime? | How it gets one / changed? |
+|---|---|---|---|
+| `src-tauri/src/lib.rs:225` | `tauri::async_runtime::block_on(async { startup_with_path(&app_data_dir).await })` | **yes** | `tauri::async_runtime::block_on` enters Tauri's Tokio runtime. Unchanged. |
+| `src-tauri/src/lib.rs:230` | `tauri::async_runtime::block_on(async { ... reconcile_interrupted_jobs(...) })` | **yes** | `tauri::async_runtime::block_on` enters Tauri's Tokio runtime. Unchanged. |
+| `src-tauri/src/lib.rs:257` | `tauri::async_runtime::spawn(async move { startup_reconcile_decoder_signature(...) })` | **yes** | `tauri::async_runtime::spawn` spawns onto Tauri's Tokio runtime. Unchanged. |
+| `src-tauri/src/lib.rs:268` -> `image_pipeline/derivatives.rs:360` | `DerivativeService::new` (`tokio::sync::Mutex::new(())`) | **no** | `const`/pure mutex construction only; `.lock().await` is only inside `async` methods. Unchanged. |
+| `src-tauri/src/lib.rs:275` -> `watcher/manager.rs:52` | `WatcherManager::new_real()` -> `NotifyWatchBackend::new()` | **no** | Uses the `notify` filesystem crate (`std::sync::Mutex<HashMap<...>>`), not `tokio::sync::Notify`. Unchanged. |
+| `src-tauri/src/lib.rs:276` -> `jobs/background.rs:133-134` | `BackgroundCoordinator::new` (`tokio::sync::Notify::new()`, `tokio::sync::Mutex::new(())`) | **no** | Pure struct constructors only; `.notified().await` and `.lock().await` run only inside async tasks. Unchanged. |
+| `src-tauri/src/lib.rs:281` -> `jobs/background.rs:415-417` | `set_notice_callback(...)` (later `emit_throttled_notice` uses `Handle::try_current()` + `tokio::time::sleep`) | **no** | Closure is only stored during `setup`, not invoked; `emit_throttled_notice` uses `Handle::try_current()` (non-panicking). Unchanged. |
+| `src-tauri/src/lib.rs:293` & `:296` | `tauri::async_runtime::spawn(async move { ... tokio::time::interval(...) })` | **yes** | `tauri::async_runtime::spawn` spawns onto Tauri's Tokio runtime; `tokio::time::interval` runs inside that `async move` task. Unchanged. |
+| `src-tauri/src/lib.rs:318` -> `jobs/background.rs:607` (now `:614`) | `background_coordinator.spawn_loop()` calling `tokio::spawn` (pre-fix) | **yes** | **Changed** from `tokio::spawn` to `tauri::async_runtime::spawn` so it spawns onto Tauri's Tokio runtime without panicking on the `setup` thread. |
+| `src-tauri/src/lib.rs:319` -> `database/search.rs:267` & `:286` | `database::spawn_search_reconcile` (`tauri::async_runtime::spawn`, `tokio::task::yield_now`) | **yes** | `tauri::async_runtime::spawn` spawns onto Tauri's Tokio runtime; `yield_now` runs inside `async move`. Unchanged. |
+| `src-tauri/src/lib.rs:320` -> `watcher/manager.rs:414` & `:419` | `watcher::spawn_watcher_and_scheduler` (`tauri::async_runtime::spawn`, `tokio::time::interval`) | **yes** | `tauri::async_runtime::spawn` spawns onto Tauri's Tokio runtime; `tokio::time::interval` runs inside `async move`. Unchanged. |
+
+*(Outside `setup`: `lib.rs:181` in `.register_asynchronous_uri_scheme_protocol` uses `tauri::async_runtime::spawn`, and `lib.rs:344` in `RunEvent::Exit` uses `tauri::async_runtime::block_on`; neither needed changes.)*
+
+### Regression test & mutation proof
+
+**Mutation (with `tokio::spawn` in `spawn_loop`):**
+
+```text
+$ cargo test --manifest-path src-tauri/Cargo.toml spawn_loop_runs_from_thread_without_tokio_runtime -- --nocapture
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 10.70s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-3abf6664b75c2142)
+
+running 1 test
+
+thread 'jobs::background::tests::spawn_loop_runs_from_thread_without_tokio_runtime' (649533) panicked at src/jobs/background.rs:615:9:
+there is no reactor running, must be called from the context of a Tokio 1.x runtime
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+test jobs::background::tests::spawn_loop_runs_from_thread_without_tokio_runtime ... FAILED
+
+failures:
+
+failures:
+    jobs::background::tests::spawn_loop_runs_from_thread_without_tokio_runtime
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 391 filtered out; finished in 0.01s
+```
+
+**Reverted to `tauri::async_runtime::spawn` (single run + 30x loop on macOS):**
+
+```text
+$ cargo test --manifest-path src-tauri/Cargo.toml spawn_loop_runs_from_thread_without_tokio_runtime -- --nocapture
+   Compiling photos-manager v0.1.0 (/Users/narayanwaraich/Desktop/Projects/photos-manager/src-tauri)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.80s
+     Running unittests src/lib.rs (src-tauri/target/debug/deps/photos_manager_lib-3abf6664b75c2142)
+
+running 1 test
+test jobs::background::tests::spawn_loop_runs_from_thread_without_tokio_runtime ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 391 filtered out; finished in 0.02s
+```
+
+```text
+$ for i in $(seq 1 30); do cargo test --manifest-path src-tauri/Cargo.toml --lib spawn_loop_runs_from_thread_without_tokio_runtime --quiet || exit 1; done && echo "ALL_30_PASSED"
+(30/30 iterations passed in 0.01s–0.02s each; ALL_30_PASSED)
+```
+
+### Start-up proof & verification
+
+- **Headless / binary start-up check (macOS sandbox, `cargo build` debug binary):** Ran `src-tauri/target/debug/photos-manager` for 3 seconds with `HOME=/tmp/pm-startup-proof` (without `pnpm tauri dev` / Vite server). The `setup` closure completed without panicking, initialized `/tmp/pm-startup-proof/Library/Application Support/com.narayanwaraich.photosmanager/catalogue.db`, and the process stayed running until `SIGTERM` (`TIMED_ALIVE_3S_OK`, `EXIT: null SIGTERM`). Note: WebKit printed sandbox extension errors (`sandbox_extension_issue_file failed ... Operation not permitted`) because the agent runs inside a filesystem sandbox; `pnpm tauri dev` with live window interaction was not run by the agent and remains for the owner on macOS and Windows.
+- **`pnpm verify` after the fix:** Passed with 0 warnings (`cargo fmt check`, `cargo clippy` 0 warnings, `cargo test`: `376 passed; 0 failed; 16 ignored`, `tsc --noEmit`, `eslint src/`, `vite build`, `5/5` ExifTool version tests, `66/66` frontend unit tests, `AGENTS.md` `7439` chars).
+
+### Commit IDs (`git log -n 10 --oneline`) and CI runs
+
+```text
+0bba683 (HEAD -> task/3A, origin/task/3A) fix(3A-startup): use tauri::async_runtime::spawn in BackgroundCoordinator::spawn_loop
+171045b docs(3A): record report commit hash in header [skip ci]
+bb47839 docs(3A): update REPORT-3A with F2 fix and Round 2 corrections [skip ci]
+0c0f011 fix(3A-metadata): log stderr byte length and exit status without text (F2)
+8349fb8 docs(3A): write REPORT-3A for commits 0 to 2 [skip ci]
+023fa7b feat(3A-themeB): FTS5 search index, AssetQuery builder, two plan families, SearchBar and filter chips
+5a36376 feat(3A-themeA): metadata ingestion, batch ExifTool bisection, normalisers, background scheduler, details UI
+1d5eefa chore(3A-part0): add T0 originals-untouched test, gate macOS bench helper (risk 106), start REPORT-3A
+ebab322 docs: sync-41, TASK-3A written (D56 accepted, D57 to D64 proposed), risks 109 to 114, lesson 27 [skip ci]
+b195b4c (tag: phase-2-complete) docs: sync-40, TASK-2B closed (5be4b70), review of amendment 37, Phase 2 gate, D54 accepted, D55 and D56, lesson 26 [skip ci]
+```
+
+**`gh run list --branch task/3A --limit 12` (raw with full IDs):**
+
+```text
+completed	success	fix(3A-startup): use tauri::async_runtime::spawn in BackgroundCoordin…	CI & Packaging Matrix	task/3A	push	49073663335	9m27s	2026-12-13T05:51:01Z
+completed	success	fix(3A-metadata): log stderr byte length and exit status without text…	CI & Packaging Matrix	task/3A	push	48930448295	9m58s	2026-12-12T04:30:44Z
+completed	success	feat(3A-themeB): FTS5 search index, AssetQuery builder, two plan fami…	CI & Packaging Matrix	task/3A	push	48764855214	18m27s	2026-12-11T10:33:58Z
+completed	success	feat(3A-themeA): metadata ingestion, batch ExifTool bisection, normal…	CI & Packaging Matrix	task/3A	push	48724088187	8m2s	2026-12-11T05:53:40Z
+completed	success	chore(3A-part0): add T0 originals-untouched test, gate macOS bench he…	CI & Packaging Matrix	task/3A	push	48720642119	6m21s	2026-12-11T05:26:09Z
+```
+
+Run `49073663335` jobs: `macos-arm64` ✓ 6m9s (`150952693493`), `Security & License check (cargo deny)` ✓ 1m0s (`150952693645`), `windows-x64` ✓ 9m24s (`150952693693`).
